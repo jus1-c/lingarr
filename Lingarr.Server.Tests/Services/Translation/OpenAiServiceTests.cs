@@ -96,6 +96,54 @@ public class OpenAiServiceTests
         VerifyRequestsSent(3);
     }
 
+    [Fact]
+    public async Task TranslateWithMediaContextAsync_ReplacesMediaContextInSystemPrompt()
+    {
+        UseSettings("Media context:\n{mediaContext}\nTranslate from {sourceLanguage} to {targetLanguage}");
+        var capturedBody = string.Empty;
+        _httpMessageHandlerMock.Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .Returns(async (HttpRequestMessage request, CancellationToken token) =>
+            {
+                capturedBody = await request.Content!.ReadAsStringAsync(token);
+                return ChatCompletionResponse("Hallo");
+            });
+
+        await _service.TranslateWithMediaContextAsync(
+            "Hello", "en", "nl", null, null, "Series: Haruhi\nEpisode: S01E01 - Pilot",
+            TestContext.Current.CancellationToken);
+
+        Assert.Contains("Series: Haruhi", capturedBody);
+        Assert.Contains("Episode: S01E01 - Pilot", capturedBody);
+        Assert.DoesNotContain("{mediaContext}", capturedBody);
+    }
+
+    [Fact]
+    public async Task TranslateBatchWithMediaContextAsync_ReplacesMediaContextInSystemPrompt()
+    {
+        UseSettings("Media context:\n{mediaContext}\nTranslate from {sourceLanguage} to {targetLanguage}");
+        var capturedBody = string.Empty;
+        _httpMessageHandlerMock.Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .Returns(async (HttpRequestMessage request, CancellationToken token) =>
+            {
+                capturedBody = await request.Content!.ReadAsStringAsync(token);
+                return ChatCompletionResponse(TranslationsJson);
+            });
+
+        await _service.TranslateBatchWithMediaContextAsync(
+            Batch(), "en", "nl", "Movie: Haruhi", TestContext.Current.CancellationToken);
+
+        Assert.Contains("Movie: Haruhi", capturedBody);
+        Assert.DoesNotContain("{mediaContext}", capturedBody);
+    }
+
     private static List<BatchSubtitleItem> Batch() =>
     [
         new() { Position = 1, Line = "Hello" },
@@ -111,13 +159,13 @@ public class OpenAiServiceTests
         }), Encoding.UTF8, "application/json")
     };
 
-    private void UseSettings()
+    private void UseSettings(string aiPrompt = "Translate from {sourceLanguage} to {targetLanguage}")
     {
         var settings = new Dictionary<string, string>
         {
             { SettingKeys.Translation.OpenAi.Model, "gpt-5" },
             { SettingKeys.Translation.OpenAi.RequestTemplate, "" },
-            { SettingKeys.Translation.AiPrompt, "Translate from {sourceLanguage} to {targetLanguage}" },
+            { SettingKeys.Translation.AiPrompt, aiPrompt },
             { SettingKeys.Translation.AiUserPrompt, "{lineToTranslate}" },
             { SettingKeys.Translation.RequestTimeout, "5" },
             { SettingKeys.Translation.MaxRetries, "3" },

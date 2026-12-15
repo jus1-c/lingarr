@@ -135,17 +135,30 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
     }
 
     /// <inheritdoc />
-    public override async Task<string> TranslateAsync(
+    public override Task<string> TranslateAsync(
         string text,
         string sourceLanguage,
         string targetLanguage,
         List<string>? contextLinesBefore,
         List<string>? contextLinesAfter,
         CancellationToken cancellationToken)
+        => TranslateWithMediaContextAsync(
+            text, sourceLanguage, targetLanguage, contextLinesBefore, contextLinesAfter,
+            mediaContext: null, cancellationToken);
+
+    /// <inheritdoc />
+    public override async Task<string> TranslateWithMediaContextAsync(
+        string text,
+        string sourceLanguage,
+        string targetLanguage,
+        List<string>? contextLinesBefore,
+        List<string>? contextLinesAfter,
+        string? mediaContext,
+        CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
 
-        var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter);
+        var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter, mediaContext);
         using var retry = new CancellationTokenSource();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, retry.Token);
 
@@ -255,10 +268,20 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
     /// <param name="targetLanguage">Target language code</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>Dictionary mapping position to translated content</returns>
-    public async Task<Dictionary<int, string>> TranslateBatchAsync(
+    public Task<Dictionary<int, string>> TranslateBatchAsync(
         List<BatchSubtitleItem> subtitleBatch,
         string sourceLanguage,
         string targetLanguage,
+        CancellationToken cancellationToken)
+        => TranslateBatchWithMediaContextAsync(
+            subtitleBatch, sourceLanguage, targetLanguage, mediaContext: null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<Dictionary<int, string>> TranslateBatchWithMediaContextAsync(
+        List<BatchSubtitleItem> subtitleBatch,
+        string sourceLanguage,
+        string targetLanguage,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
@@ -271,7 +294,7 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         {
             try
             {
-                return ValidateAllPositions(subtitleBatch, await TranslateBatchWithLocalAiApi(subtitleBatch, linked.Token));
+                return ValidateAllPositions(subtitleBatch, await TranslateBatchWithLocalAiApi(subtitleBatch, mediaContext, linked.Token));
             }
             catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
             {
@@ -319,32 +342,34 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
 
     private async Task<Dictionary<int, string>> TranslateBatchWithLocalAiApi(
         List<BatchSubtitleItem> subtitleBatch,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         if (!_isChatEndpoint)
         {
-            return await TranslateBatchWithGenerateApi(subtitleBatch, cancellationToken);
+            return await TranslateBatchWithGenerateApi(subtitleBatch, mediaContext, cancellationToken);
         }
 
         if (!_structuredOutput)
         {
-            return await TranslateBatchWithJsonParsing(subtitleBatch, cancellationToken);
+            return await TranslateBatchWithJsonParsing(subtitleBatch, mediaContext, cancellationToken);
         }
 
         // Try structured output first (OpenAI-compatible format)
         try
         {
-            return await TranslateBatchWithStructuredOutput(subtitleBatch, cancellationToken);
+            return await TranslateBatchWithStructuredOutput(subtitleBatch, mediaContext, cancellationToken);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Structured output failed, falling back to JSON parsing");
-            return await TranslateBatchWithJsonParsing(subtitleBatch, cancellationToken);
+            return await TranslateBatchWithJsonParsing(subtitleBatch, mediaContext, cancellationToken);
         }
     }
 
     private async Task<Dictionary<int, string>> TranslateBatchWithStructuredOutput(
         List<BatchSubtitleItem> subtitleBatch,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         var responseFormat = new
@@ -389,7 +414,7 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
             }
         };
 
-        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch));
+        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch), mediaContext);
         var bodyJson = _requestTemplateService.BuildRequestBody(_chatRequestTemplate!, replacements);
         bodyJson = _requestTemplateService.SetRequestFields(bodyJson, new Dictionary<string, object?>
         {
@@ -450,9 +475,10 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
 
     private async Task<Dictionary<int, string>> TranslateBatchWithJsonParsing(
         List<BatchSubtitleItem> subtitleBatch,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
-        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch));
+        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch), mediaContext);
         var bodyJson = _requestTemplateService.BuildRequestBody(_chatRequestTemplate!, replacements);
 
         var requestContent = new StringContent(
@@ -513,9 +539,10 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
 
     private async Task<Dictionary<int, string>> TranslateBatchWithGenerateApi(
         List<BatchSubtitleItem> subtitleBatch,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
-        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch));
+        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch), mediaContext);
         replacements["systemPrompt"] +=
             "\n\nPlease return the response as a JSON array with objects containing 'position' and 'line' fields. Example: [{\"position\": 1, \"line\": \"translated text\"}]";
         var bodyJson = _requestTemplateService.BuildRequestBody(_generateRequestTemplate!, replacements);

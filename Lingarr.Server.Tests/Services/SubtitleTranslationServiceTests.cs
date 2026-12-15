@@ -891,6 +891,90 @@ public class SubtitleTranslationServiceTests
     }
 
     [Fact]
+    public async Task TranslateSubtitles_PassesMediaContextToTranslationService()
+    {
+        // Arrange
+        string? capturedContext = null;
+        var translationServiceMock = new Mock<ITranslationService>();
+        translationServiceMock
+            .Setup(t => t.GetLanguagePair(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string source, string target, CancellationToken _) =>
+                new LanguagePair { Source = source, Target = target, Tier = MatchTier.Exact });
+        translationServiceMock
+            .Setup(t => t.TranslateWithMediaContextAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<List<string>?>(), It.IsAny<List<string>?>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string _, string _, string _, List<string>? _, List<string>? _, string? mediaContext, CancellationToken _) =>
+            {
+                capturedContext = mediaContext;
+                return "hola";
+            });
+        var progress = new Mock<IProgressService>();
+        progress.Setup(p => p.Emit(It.IsAny<TranslationRequest>(), It.IsAny<int>())).Returns(Task.CompletedTask);
+        progress.Setup(p => p.EmitLine(It.IsAny<TranslationRequest>(), It.IsAny<int>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<LanguagePair?>()))
+            .Returns(Task.CompletedTask);
+        var service = new SubtitleTranslationService(
+            [new TranslationServiceEntry("test", translationServiceMock.Object, null)],
+            NullLogger.Instance,
+            progress.Object,
+            mediaContext: "Series: Haruhi\nEpisode: S01E01 - Pilot");
+
+        // Act
+        await service.TranslateSubtitles([Subtitle(1, "hello")], NewRequest(),
+            stripSubtitleFormatting: false,
+            preserveLineBreaks: false,
+            contextBefore: 0,
+            contextAfter: 0,
+            CancellationToken.None);
+
+        // Assert
+        Assert.Equal("Series: Haruhi\nEpisode: S01E01 - Pilot", capturedContext);
+    }
+
+    [Fact]
+    public async Task TranslateSubtitlesBatch_PassesMediaContextToBatchTranslationService()
+    {
+        // Arrange
+        string? capturedContext = null;
+        var translationServiceMock = new Mock<ITranslationService>();
+        translationServiceMock
+            .Setup(t => t.GetLanguagePair(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string source, string target, CancellationToken _) =>
+                new LanguagePair { Source = source, Target = target, Tier = MatchTier.Exact });
+        var batchServiceMock = new Mock<IBatchTranslationService>();
+        batchServiceMock
+            .Setup(b => b.TranslateBatchWithMediaContextAsync(
+                It.IsAny<List<BatchSubtitleItem>>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((List<BatchSubtitleItem> items, string _, string _, string? mediaContext, CancellationToken _) =>
+            {
+                capturedContext = mediaContext;
+                return items.ToDictionary(i => i.Position, i => "translated " + i.Position);
+            });
+        var progress = new Mock<IProgressService>();
+        progress.Setup(p => p.Emit(It.IsAny<TranslationRequest>(), It.IsAny<int>())).Returns(Task.CompletedTask);
+        progress.Setup(p => p.EmitLines(It.IsAny<TranslationRequest>(), It.IsAny<List<TranslatedLineData>>()))
+            .Returns(Task.CompletedTask);
+        var service = new SubtitleTranslationService(
+            [new TranslationServiceEntry("test", translationServiceMock.Object, batchServiceMock.Object)],
+            NullLogger.Instance,
+            progress.Object,
+            mediaContext: "Movie: Haruhi");
+
+        // Act
+        await service.TranslateSubtitlesBatch([Subtitle(1, "hello")], NewRequest(),
+            stripSubtitleFormatting: false,
+            preserveLineBreaks: false,
+            batchSize: 10,
+            CancellationToken.None);
+
+        // Assert
+        Assert.Equal("Movie: Haruhi", capturedContext);
+    }
+
+    [Fact]
     public async Task TranslateSubtitleLine_NoServiceSupportsPair_Throws()
     {
         // Arrange

@@ -69,7 +69,18 @@ Both templates accept the same placeholders:
 | `{contextAfter}` | The lines following it, as many as the context setting allows. Empty when that setting is `0`. Same form as `{contextBefore}`, without translations. |
 | `{sourceLanguage}` | The language being translated from. |
 | `{targetLanguage}` | The language being translated to. |
+| `{mediaContext}` | Metadata for the media being translated, synced from Sonarr or Radarr: the series title, series overview and original language plus the episode number, title and overview for TV episodes, or the movie title, overview and original language for movies. Empty when none is stored. |
 | `{model}` | The configured model. |
+
+`{mediaContext}` is available in the system prompt (`AI_PROMPT`) both with and without batch translation; batch translation does not use the user prompt. For example:
+
+```
+Use the following media context as reference only. Do not translate or repeat it.
+
+{mediaContext}
+
+Translate the subtitle lines from {sourceLanguage} to {targetLanguage}.
+```
 
 With **Structured context with translations** enabled, each context line is one JSON object with `position`, `line` and, once the line has been translated, `translation`, for example `{"position":12,"line":"Hold it!","translation":"Wacht even!"}`. If you enable it, tell the model in your prompt to follow those earlier translations, for example: `When a [Context-Before] entry includes a "translation" field, follow that earlier translation.`
 

@@ -51,6 +51,7 @@ public class SubtitleTranslationService
     private readonly ILogger _logger;
     private readonly bool _useTranslatedContext;
     private readonly bool _mergeStackedLines;
+    private readonly string? _mediaContext;
     private readonly Dictionary<int, (string Service, LanguagePair Pair)> _translationByPosition = [];
     private readonly HashSet<string> _loggedSkips = [];
     private readonly HashSet<TranslationCandidate> _loggedFallbacks = [];
@@ -74,7 +75,8 @@ public class SubtitleTranslationService
         ILogger logger,
         IProgressService? progressService = null,
         bool useTranslatedContext = false,
-        bool mergeStackedLines = true)
+        bool mergeStackedLines = true,
+        string? mediaContext = null)
     {
         if (services.Count == 0)
         {
@@ -85,6 +87,7 @@ public class SubtitleTranslationService
         _logger = logger;
         _useTranslatedContext = useTranslatedContext;
         _mergeStackedLines = mergeStackedLines;
+        _mediaContext = mediaContext;
     }
 
     private readonly record struct TranslationCandidate(TranslationServiceEntry Entry, LanguagePair Pair, int ChainIndex);
@@ -183,7 +186,8 @@ public class SubtitleTranslationService
                     SourceLanguage = translationRequest.SourceLanguage,
                     TargetLanguage = translationRequest.TargetLanguage,
                     ContextLinesBefore = contextLinesBefore.Count > 0 ? contextLinesBefore : null,
-                    ContextLinesAfter = contextLinesAfter.Count > 0 ? contextLinesAfter : null
+                    ContextLinesAfter = contextLinesAfter.Count > 0 ? contextLinesAfter : null,
+                    MediaContext = _mediaContext
                 }, cancellationToken);
                 if (_mergeStackedLines)
                 {
@@ -247,13 +251,22 @@ public class SubtitleTranslationService
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var translated = await candidate.Entry.Service.TranslateAsync(
-                    translateAbleSubtitle.SubtitleLine,
-                    candidate.Pair.Source,
-                    candidate.Pair.Target,
-                    translateAbleSubtitle.ContextLinesBefore,
-                    translateAbleSubtitle.ContextLinesAfter,
-                    cancellationToken);
+                var translated = string.IsNullOrWhiteSpace(translateAbleSubtitle.MediaContext)
+                    ? await candidate.Entry.Service.TranslateAsync(
+                        translateAbleSubtitle.SubtitleLine,
+                        candidate.Pair.Source,
+                        candidate.Pair.Target,
+                        translateAbleSubtitle.ContextLinesBefore,
+                        translateAbleSubtitle.ContextLinesAfter,
+                        cancellationToken)
+                    : await candidate.Entry.Service.TranslateWithMediaContextAsync(
+                        translateAbleSubtitle.SubtitleLine,
+                        candidate.Pair.Source,
+                        candidate.Pair.Target,
+                        translateAbleSubtitle.ContextLinesBefore,
+                        translateAbleSubtitle.ContextLinesAfter,
+                        translateAbleSubtitle.MediaContext,
+                        cancellationToken);
                 LogFallback(candidate, translateAbleSubtitle.SourceLanguage, translateAbleSubtitle.TargetLanguage);
                 return (translated, candidate.Entry.Name, candidate.Pair);
             }
@@ -480,11 +493,18 @@ public class SubtitleTranslationService
             };
         }).ToList();
 
-        var batchResults = await candidate.Entry.BatchService!.TranslateBatchAsync(
-            batchItems,
-            candidate.Pair.Source,
-            candidate.Pair.Target,
-            cancellationToken);
+        var batchResults = string.IsNullOrWhiteSpace(_mediaContext)
+            ? await candidate.Entry.BatchService!.TranslateBatchAsync(
+                batchItems,
+                candidate.Pair.Source,
+                candidate.Pair.Target,
+                cancellationToken)
+            : await candidate.Entry.BatchService!.TranslateBatchWithMediaContextAsync(
+                batchItems,
+                candidate.Pair.Source,
+                candidate.Pair.Target,
+                _mediaContext,
+                cancellationToken);
 
         foreach (var subtitle in toTranslate)
         {

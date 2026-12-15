@@ -36,6 +36,8 @@ public class ShowSync : IShowSync
                 Title = sonarrShow.Title,
                 Path = sonarrShow.Path,
                 DateAdded = !string.IsNullOrEmpty(sonarrShow.Added) ? UtcDateTime.Parse(sonarrShow.Added) : DateTimeOffset.UtcNow,
+                Overview = sonarrShow.Overview,
+                OriginalLanguage = sonarrShow.OriginalLanguage?.Name,
                 IncludeInTranslation = defaultInclude
             };
             _dbContext.Shows.Add(showEntity);
@@ -45,6 +47,8 @@ public class ShowSync : IShowSync
             showEntity.Title = sonarrShow.Title;
             showEntity.Path = sonarrShow.Path;
             showEntity.DateAdded = !string.IsNullOrEmpty(sonarrShow.Added) ? UtcDateTime.Parse(sonarrShow.Added) : DateTimeOffset.UtcNow;
+            showEntity.Overview = sonarrShow.Overview;
+            showEntity.OriginalLanguage = sonarrShow.OriginalLanguage?.Name;
         }
 
         if (sonarrShow.Images?.Any() == true)

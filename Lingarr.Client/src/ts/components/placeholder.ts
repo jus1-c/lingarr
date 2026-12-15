@@ -54,6 +54,12 @@ export const PLACEHOLDER: Record<string, IPlaceholder> = {
         title: 'Context After',
         description: 'Subtitles after the subtitle line that can be used as context'
     },
+    MEDIA_CONTEXT: {
+        placeholder: '{mediaContext}',
+        placeholderText: 'insert {mediaContext}',
+        title: 'Media Context',
+        description: 'Series and episode overview, or movie overview, synced from Sonarr/Radarr'
+    },
     SOURCE_LINE: {
         placeholder: '{sourceLine}',
         placeholderText: 'insert {sourceLine}',

@@ -10,6 +10,8 @@ public class Movie : BaseEntity, IMedia
     public required string? Path { get; set; }
     public string? MediaHash { get; set; } = string.Empty;
     public required DateTimeOffset? DateAdded { get; set; }
+    public string? Overview { get; set; }
+    public string? OriginalLanguage { get; set; }
     public List<Image> Images { get; set; } = new();
     public bool IncludeInTranslation { get; set; } = true;
     public int? TranslationAgeThreshold { get; set; }

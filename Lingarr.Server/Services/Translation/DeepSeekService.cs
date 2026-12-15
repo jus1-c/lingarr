@@ -93,17 +93,30 @@ public class DeepSeekService : BaseLanguageService, IProofreadService
     }
 
     /// <inheritdoc />
-    public override async Task<string> TranslateAsync(
+    public override Task<string> TranslateAsync(
         string text,
         string sourceLanguage,
         string targetLanguage,
         List<string>? contextLinesBefore, 
         List<string>? contextLinesAfter, 
         CancellationToken cancellationToken)
+        => TranslateWithMediaContextAsync(
+            text, sourceLanguage, targetLanguage, contextLinesBefore, contextLinesAfter,
+            mediaContext: null, cancellationToken);
+
+    /// <inheritdoc />
+    public override async Task<string> TranslateWithMediaContextAsync(
+        string text,
+        string sourceLanguage,
+        string targetLanguage,
+        List<string>? contextLinesBefore, 
+        List<string>? contextLinesAfter, 
+        string? mediaContext,
+        CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
 
-        var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter);
+        var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter, mediaContext);
 
         return await TranslateWithChatApi(replacements, cancellationToken);
     }
