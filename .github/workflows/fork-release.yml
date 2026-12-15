@@ -35,7 +35,6 @@ env:
 jobs:
   sync:
     name: Sync upstream main
-    if: github.event_name != 'push' && inputs.skip_sync != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -44,6 +43,7 @@ jobs:
           fetch-depth: 0
 
       - name: Merge upstream main
+        if: github.event_name != 'push' && inputs.skip_sync != true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -59,7 +59,6 @@ jobs:
   verify:
     name: Test
     needs: [ sync ]
-    if: always() && !cancelled() && (needs.sync.result == 'success' || needs.sync.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
