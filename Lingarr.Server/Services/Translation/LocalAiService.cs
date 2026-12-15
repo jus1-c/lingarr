@@ -200,21 +200,30 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
     }
 
     /// <inheritdoc />
-    public async Task<string> CompleteAsync(
-        string systemPrompt,
-        string userPrompt,
+    public async Task<string> CompleteConversationAsync(
+        IReadOnlyList<Lingarr.Server.Models.RequestTemplates.ChatMessage> messages,
         string sourceLanguage,
         string targetLanguage,
         CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
+        if (!_isChatEndpoint)
+        {
+            throw new TranslationException("Smart translation harness requires a chat completions endpoint.");
+        }
 
         var replacements = new Dictionary<string, string>(_replacements)
         {
             ["model"] = _model!,
-            ["systemPrompt"] = systemPrompt,
-            ["userMessage"] = userPrompt
+            ["systemPrompt"] = string.Empty,
+            ["userMessage"] = string.Empty
         };
+        var bodyJson = _requestTemplateService.BuildRequestBody(_chatRequestTemplate!, replacements);
+        bodyJson = _requestTemplateService.SetRequestFields(bodyJson, new Dictionary<string, object?>
+        {
+            ["messages"] = messages
+        });
+
         using var retry = new CancellationTokenSource();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, retry.Token);
 
@@ -223,7 +232,7 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         {
             try
             {
-                return await CompleteWithLocalAiApi(replacements, retry.Token);
+                return await SendConversationAsync(bodyJson, retry.Token);
             }
             catch (TranslationResponseException ex)
             {
@@ -243,6 +252,10 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
             {
                 throw;
             }
+            catch (TranslationException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Unexpected error during harness completion attempt {Attempt}", attempt);
@@ -251,6 +264,66 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         }
 
         throw new TranslationException("Harness completion failed after maximum retry attempts.");
+    }
+
+    private async Task<string> SendConversationAsync(string bodyJson, CancellationToken cancellationToken)
+    {
+        var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+        var response = await _httpClient.PostAsync(_endpoint, content, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            var responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
+            _logger.LogError(
+                "LocalAI harness request to {Endpoint} failed with status {StatusCode}: {ResponseContent}",
+                _endpoint, response.StatusCode, responseContent);
+            if (IsContextLengthError(response.StatusCode, responseContent))
+            {
+                throw new TranslationContextException(
+                    $"LocalAI rejected the harness context with status {response.StatusCode}: {responseContent}");
+            }
+
+            throw new TranslationResponseException(
+                $"LocalAI chat API request failed with status {response.StatusCode}: {responseContent}");
+        }
+
+        var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+        var chatResponse = JsonSerializer.Deserialize<ChatResponse>(responseBody);
+        if (chatResponse?.Choices == null || chatResponse.Choices.Count == 0)
+        {
+            throw new TranslationResponseException("Invalid or empty response from chat API.");
+        }
+
+        var choice = chatResponse.Choices[0];
+        if (string.Equals(choice.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new TranslationOutputTruncatedException(
+                "LocalAI stopped the harness response at the output token limit.");
+        }
+
+        return choice.Message.Content;
+    }
+
+    private static bool IsContextLengthError(HttpStatusCode statusCode, string content)
+    {
+        if (statusCode is not (HttpStatusCode.BadRequest
+            or HttpStatusCode.RequestEntityTooLarge
+            or HttpStatusCode.UnprocessableEntity))
+        {
+            return false;
+        }
+
+        var patterns = new[]
+        {
+            "context length",
+            "context_length_exceeded",
+            "maximum context",
+            "too many tokens",
+            "token limit",
+            "prompt is too long",
+            "input is too long",
+            "reduce the length"
+        };
+        return patterns.Any(pattern => content.Contains(pattern, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <inheritdoc />

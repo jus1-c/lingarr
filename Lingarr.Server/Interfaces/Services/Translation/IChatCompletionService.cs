@@ -1,14 +1,14 @@
+using Lingarr.Server.Models.RequestTemplates;
+
 namespace Lingarr.Server.Interfaces.Services.Translation;
 
 /// <summary>
-/// Runs a raw chat completion for the translation harness without imposing the standard
-/// batch translation prompt or response shape.
+/// Runs one chat completion over a shared conversation history for the translation harness.
 /// </summary>
 public interface IChatCompletionService
 {
-    Task<string> CompleteAsync(
-        string systemPrompt,
-        string userPrompt,
+    Task<string> CompleteConversationAsync(
+        IReadOnlyList<ChatMessage> messages,
         string sourceLanguage,
         string targetLanguage,
         CancellationToken cancellationToken);
