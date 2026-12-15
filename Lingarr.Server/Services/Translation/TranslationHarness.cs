@@ -170,11 +170,12 @@ public class TranslationHarness
 
             if (_termLookup != null)
             {
+                var lookupTitle = ResolveLookupTitle(request.Title, mediaContext);
                 foreach (var term in terms.Where(term => term.NeedsLookup).Take(MaxLookupTerms))
                 {
                     try
                     {
-                        var query = $"{request.Title} {term.Term}".Trim();
+                        var query = $"{lookupTitle} {term.Term}".Trim();
                         term.Lookup = await _termLookup.LookupAsync(query, cancellationToken);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -367,6 +368,23 @@ public class TranslationHarness
             builder.AppendLine("Glossary:");
             builder.AppendLine(glossary);
         }
+    }
+
+    private static string ResolveLookupTitle(string requestTitle, string? mediaContext)
+    {
+        if (!string.IsNullOrWhiteSpace(mediaContext))
+        {
+            var firstLine = mediaContext.Split('\n')[0].Trim();
+            foreach (var prefix in new[] { "Series: ", "Movie: " })
+            {
+                if (firstLine.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return firstLine[prefix.Length..].Trim();
+                }
+            }
+        }
+
+        return requestTitle;
     }
 
     private static List<string> GetContentLines(SubtitleItem subtitle, bool stripSubtitleFormatting) =>

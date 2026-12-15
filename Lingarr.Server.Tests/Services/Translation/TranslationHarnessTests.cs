@@ -291,14 +291,13 @@ public class TranslationHarnessTests
             Pair(),
             stripSubtitleFormatting: false,
             preserveLineBreaks: false,
-            mediaContext: null,
+            mediaContext: "Series: The Melancholy of Haruhi Suzumiya\nEpisode: S01E01",
             humanize: false,
             progressService: null,
             CancellationToken.None);
 
         Assert.Single(lookup.Queries);
-        Assert.Contains("The Melancholy of Haruhi Suzumiya", lookup.Queries[0]);
-        Assert.Contains("ハルヒ", lookup.Queries[0]);
+        Assert.Equal("The Melancholy of Haruhi Suzumiya ハルヒ", lookup.Queries[0]);
         Assert.Contains("Wikipedia snippet about Haruhi", draftSystems.Single());
         Assert.Contains("SOS Brigade", draftSystems.Single());
     }
