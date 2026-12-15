@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Hangfire;
@@ -291,9 +292,61 @@ public class TranslateControllerContentTests : IDisposable
         Times.Never);
 
     [Fact]
-    public async Task TranslateContent_BatchEnabled_TranslatesEveryLineInOneCall()
+    public async Task TranslateContent_HarnessEnabled_RunsHarnessInsteadOfBatch()
     {
+        _settings[SettingKeys.Translation.HarnessEnabled] = "true";
+        _settings[SettingKeys.Translation.HarnessHumanize] = "true";
+        _settings[SettingKeys.Translation.UseBatchTranslation] = "true";
+        var chat = _translationServiceMock.As<IChatCompletionService>();
+        chat.Setup(service => service.CompleteConversationAsync(
+                It.IsAny<IReadOnlyList<Lingarr.Server.Models.RequestTemplates.ChatMessage>>(),
+                It.IsAny<string>(),
+                It.IsAny<string>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyList<Lingarr.Server.Models.RequestTemplates.ChatMessage> messages,
+                string _, string _, CancellationToken _) =>
+            {
+                var content = messages.Last(message => message.Role == "user").Content;
+                var start = content.IndexOf('{');
+                var end = content.LastIndexOf('}');
+                using var document = JsonDocument.Parse(content[start..(end + 1)]);
+                return document.RootElement.GetProperty("task").GetString() switch
+                {
+                    "build_glossary" => """{"terms":[]}""",
+                    "translate_chunk" => JsonSerializer.Serialize(new
+                    {
+                        translations = document.RootElement.GetProperty("cues").EnumerateArray()
+                            .Select(cue => new
+                            {
+                                position = cue.GetProperty("position").GetInt32(),
+                                line = "vi:" + cue.GetProperty("line").GetString()
+                            })
+                    }),
+                    "review_chunk" => """{"edits":[]}""",
+                    "final_review" => """{"edits":[]}""",
+                    _ => throw new InvalidOperationException()
+                };
+            });
+
         var response = await _controller.TranslateContent(
+            NewContent("First line", "Second line"));
+
+        var results = AssertOk(response);
+        Assert.Equal(
+            ["vi:First line", "vi:Second line"],
+            results.OrderBy(result => result.Position).Select(result => result.Line));
+        VerifyNoBatchCall();
+        VerifyNoLineCall();
+        chat.Verify(service => service.CompleteConversationAsync(
+            It.IsAny<IReadOnlyList<Lingarr.Server.Models.RequestTemplates.ChatMessage>>(),
+            It.IsAny<string>(),
+            It.IsAny<string>(),
+            It.IsAny<CancellationToken>()), Times.AtLeast(3));
+    }
+
+    [Fact]
+    public async Task TranslateContent_BatchEnabled_TranslatesEveryLineInOneCall()
+    {        var response = await _controller.TranslateContent(
             NewContent("First line", "Second line", "Third line"));
 
         var results = AssertOk(response);

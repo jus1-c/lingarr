@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -67,6 +68,9 @@ public class TranslationHarness
         var systemPrompt = BuildSystemPrompt(request, mediaContext);
         var session = new HarnessSession();
         session.AddSystem(systemPrompt);
+        _logger.LogInformation(
+            "Harness session started: {CueCount} cues, {SourceLanguage}->{TargetLanguage}, humanize={Humanize}",
+            subtitles.Count, request.SourceLanguage, request.TargetLanguage, humanize);
         var (glossary, lookupNotes) = await BuildGlossaryAsync(
             session, subtitles, request, chat, stripSubtitleFormatting, mediaContext, cancellationToken);
 
@@ -90,6 +94,7 @@ public class TranslationHarness
 
             try
             {
+                var chunkStopwatch = Stopwatch.StartNew();
                 var draft = await TranslateDraftAsync(
                     session, chunk, contextBefore, contextAfter, request, chat,
                     stripSubtitleFormatting, lookupNotes, index == 0, cancellationToken);
@@ -103,6 +108,10 @@ public class TranslationHarness
                 }
 
                 index += chunk.Count;
+                _logger.LogInformation(
+                    "Harness chunk {FirstPosition}-{LastPosition} done: {CueCount} cues in {ElapsedMs} ms ({Messages} session messages, {Accepted} accepted)",
+                    chunk[0].Position, chunk[^1].Position, chunk.Count,
+                    chunkStopwatch.ElapsedMilliseconds, session.Messages.Count, accepted.Count);
                 if (progressService != null)
                 {
                     var progress = (int)Math.Round((double)index * 90 / subtitles.Count);
@@ -142,8 +151,8 @@ public class TranslationHarness
                     systemPrompt, glossary, lookupNotes, accepted,
                     keepAllTranslations: compactionLevel == 1);
                 _logger.LogWarning(ex,
-                    "Harness context exceeded the model limit; compacted the session (level {Level}, chunk size {ChunkSize}).",
-                    compactionLevel, chunkSize);
+                    "Harness context exceeded the model limit; compacted the session (level {Level}, chunk size {ChunkSize}, kept translations {KeptTranslations})",
+                    compactionLevel, chunkSize, accepted.Count);
             }
         }
 
@@ -197,6 +206,7 @@ public class TranslationHarness
         CancellationToken cancellationToken)
     {
         var snapshot = session.Snapshot();
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             var payload = JsonSerializer.Serialize(new
@@ -224,7 +234,7 @@ public class TranslationHarness
             var response = await chat.CompleteConversationAsync(
                 session.Messages, request.SourceLanguage, request.TargetLanguage, cancellationToken);
             session.AddAssistant(response);
-            var parsed = ParseObject<GlossaryResponse>(response);
+            var parsed = ParseObject<GlossaryResponse>(response, "glossary");
             var terms = parsed?.Terms?
                 .Where(term => !string.IsNullOrWhiteSpace(term.Term))
                 .Take(MaxGlossaryTerms)
@@ -232,6 +242,9 @@ public class TranslationHarness
             if (terms == null || terms.Count == 0)
             {
                 session.Rollback(snapshot);
+                _logger.LogInformation(
+                    "Harness glossary empty or invalid; continuing without a glossary after {ElapsedMs} ms",
+                    stopwatch.ElapsedMilliseconds);
                 return (string.Empty, string.Empty);
             }
 
@@ -244,6 +257,11 @@ public class TranslationHarness
                 var notes = string.IsNullOrWhiteSpace(term.Notes) ? string.Empty : $" — {term.Notes!.Trim()}";
                 return $"- {term.Term!.Trim()} -> {rendering}{notes}";
             }));
+            _logger.LogInformation(
+                "Harness glossary ready: {TermCount} terms, {LookupCount} lookup notes in {ElapsedMs} ms",
+                terms.Count,
+                string.IsNullOrEmpty(lookupNotes) ? 0 : lookupNotes.Split('\n').Length,
+                stopwatch.ElapsedMilliseconds);
             return (glossary, lookupNotes);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -326,13 +344,16 @@ public class TranslationHarness
         }
 
         session.AddAssistant(response);
-        var parsed = ParseObject<TranslationResponse>(response);
+        var parsed = ParseObject<TranslationResponse>(response, "draft");
         if (TryMapTranslations(parsed?.Translations, expected, out var translations))
         {
             return translations;
         }
 
         session.Rollback(snapshot);
+        _logger.LogDebug(
+            "Harness draft response rejected for {CueCount} cues: missing, duplicate, unknown or empty positions",
+            expected.Count);
         throw new TranslationOutputTruncatedException(
             "Harness draft response was missing, truncated or invalid for one or more cues.");
     }
@@ -357,7 +378,7 @@ public class TranslationHarness
             var response = await chat.CompleteConversationAsync(
                 session.Messages, request.SourceLanguage, request.TargetLanguage, cancellationToken);
             session.AddAssistant(response);
-            var parsed = ParseObject<ReviewResponse>(response);
+            var parsed = ParseObject<ReviewResponse>(response, "chunk_review");
             if (parsed?.Edits == null || !TryApplyEdits(parsed.Edits, draft, out var revised))
             {
                 session.Rollback(snapshot);
@@ -365,6 +386,9 @@ public class TranslationHarness
                 return draft;
             }
 
+            _logger.LogDebug(
+                "Harness chunk review changed {ChangedCount} of {CueCount} cues",
+                revised.Count(entry => draft[entry.Key] != entry.Value), draft.Count);
             return revised;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -441,6 +465,7 @@ public class TranslationHarness
         CancellationToken cancellationToken)
     {
         var snapshot = session.Snapshot();
+        var stopwatch = Stopwatch.StartNew();
         var cues = subtitles.Select(subtitle => new
         {
             position = subtitle.Position,
@@ -462,7 +487,7 @@ public class TranslationHarness
             var response = await chat.CompleteConversationAsync(
                 session.Messages, request.SourceLanguage, request.TargetLanguage, cancellationToken);
             session.AddAssistant(response);
-            var parsed = ParseObject<ReviewResponse>(response);
+            var parsed = ParseObject<ReviewResponse>(response, "final_review");
             if (parsed?.Edits == null || !TryApplyEdits(parsed.Edits, translations, out var revised))
             {
                 session.Rollback(snapshot);
@@ -470,6 +495,11 @@ public class TranslationHarness
                 return translations;
             }
 
+            _logger.LogInformation(
+                "Harness final review done: changed {ChangedCount} of {CueCount} cues in {ElapsedMs} ms",
+                revised.Count(entry => translations[entry.Key] != entry.Value),
+                translations.Count,
+                stopwatch.ElapsedMilliseconds);
             return revised;
         }
         catch
@@ -608,10 +638,11 @@ public class TranslationHarness
             : [translated];
     }
 
-    private static T? ParseObject<T>(string? response) where T : class
+    private T? ParseObject<T>(string? response, string stage) where T : class
     {
         if (string.IsNullOrWhiteSpace(response))
         {
+            _logger.LogDebug("Harness {Stage} returned an empty response", stage);
             return null;
         }
 
@@ -619,6 +650,9 @@ public class TranslationHarness
         var end = response.LastIndexOf('}');
         if (start < 0 || end <= start)
         {
+            _logger.LogDebug(
+                "Harness {Stage} response had no JSON object: {Preview}",
+                stage, PreviewResponse(response));
             return null;
         }
 
@@ -626,10 +660,18 @@ public class TranslationHarness
         {
             return JsonSerializer.Deserialize<T>(response[start..(end + 1)], JsonOptions);
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
+            _logger.LogDebug(
+                ex, "Harness {Stage} returned invalid JSON: {Preview}", stage, PreviewResponse(response));
             return null;
         }
+    }
+
+    private static string PreviewResponse(string value)
+    {
+        var singleLine = value.Replace('\r', ' ').Replace('\n', ' ');
+        return singleLine.Length <= 300 ? singleLine : singleLine[..300] + "...";
     }
 
     private static bool TryMapTranslations(

@@ -18,6 +18,30 @@ public class ChatResponse
 {
     [JsonPropertyName("choices")] 
     public List<ChatChoice> Choices { get; set; } = new();
+
+    [JsonPropertyName("usage")]
+    public ChatUsage? Usage { get; set; }
+}
+
+public class ChatUsage
+{
+    [JsonPropertyName("prompt_tokens")]
+    public int? PromptTokens { get; set; }
+
+    [JsonPropertyName("completion_tokens")]
+    public int? CompletionTokens { get; set; }
+
+    [JsonPropertyName("total_tokens")]
+    public int? TotalTokens { get; set; }
+
+    [JsonPropertyName("prompt_tokens_details")]
+    public ChatPromptTokensDetails? PromptTokensDetails { get; set; }
+}
+
+public class ChatPromptTokensDetails
+{
+    [JsonPropertyName("cached_tokens")]
+    public int? CachedTokens { get; set; }
 }
 
 public class ChatChoice

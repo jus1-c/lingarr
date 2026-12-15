@@ -17,6 +17,7 @@ using Lingarr.Server.Models.Batch.Response;
 using Lingarr.Server.Models.FileSystem;
 using Lingarr.Server.Models.TranslationRequests;
 using Lingarr.Server.Services.Subtitle;
+using Lingarr.Server.Services.Translation;
 using System.Collections.Concurrent;
 using System.Linq.Expressions;
 using Microsoft.AspNetCore.SignalR;
@@ -38,6 +39,7 @@ public class TranslationRequestService : ITranslationRequestService
     private readonly ISubtitleService _subtitleService;
     private readonly ITranslationRequestEventService _eventService;
     private readonly IMediaContextBuilder? _mediaContextBuilder;
+    private readonly ITermLookupService? _termLookup;
     private readonly ILogger<TranslationRequestService> _logger;
     private const string ManualService = "manual";
     private static readonly ConcurrentDictionary<int, CancellationTokenSource> _asyncTranslationJobs = new();
@@ -55,7 +57,8 @@ public class TranslationRequestService : ITranslationRequestService
         ISubtitleService subtitleService,
         ITranslationRequestEventService eventService,
         ILogger<TranslationRequestService> logger,
-        IMediaContextBuilder? mediaContextBuilder = null)
+        IMediaContextBuilder? mediaContextBuilder = null,
+        ITermLookupService? termLookup = null)
     {
         _dbContext = dbContext;
         _hubContext = hubContext;
@@ -70,6 +73,7 @@ public class TranslationRequestService : ITranslationRequestService
         _eventService = eventService;
         _logger = logger;
         _mediaContextBuilder = mediaContextBuilder;
+        _termLookup = termLookup;
     }
 
     /// <inheritdoc />
@@ -840,7 +844,9 @@ public class TranslationRequestService : ITranslationRequestService
                 SettingKeys.Translation.PreserveLineBreaks,
                 SettingKeys.Translation.AiContextBefore,
                 SettingKeys.Translation.AiContextAfter,
-                SettingKeys.Translation.AiContextUseTranslated
+                SettingKeys.Translation.AiContextUseTranslated,
+                SettingKeys.Translation.HarnessEnabled,
+                SettingKeys.Translation.HarnessHumanize
             ]);
             var preserveLineBreaks = settings[SettingKeys.Translation.PreserveLineBreaks] == "true";
             var stripSubtitleFormatting = settings[SettingKeys.Translation.StripSubtitleFormatting] == "true";
@@ -934,7 +940,52 @@ public class TranslationRequestService : ITranslationRequestService
                 : await _mediaContextBuilder.BuildContext(mediaId, translateAbleContent.MediaType, cancellationToken);
 
             // Process Translation
-            if (settings[SettingKeys.Translation.UseBatchTranslation] == "true"
+            var harnessEntry = services.FirstOrDefault(e => e.Service is IChatCompletionService);
+            if (settings.GetValueOrDefault(SettingKeys.Translation.HarnessEnabled) == "true"
+                && harnessEntry != null)
+            {
+                var pair = await harnessEntry.Service.GetLanguagePair(
+                    translateAbleContent.SourceLanguage,
+                    translateAbleContent.TargetLanguage,
+                    cancellationToken);
+                if (pair == null)
+                {
+                    throw new TranslationException(
+                        $"No translation service supports the harness language pair {translateAbleContent.SourceLanguage}->{translateAbleContent.TargetLanguage}.");
+                }
+
+                var humanize = settings.GetValueOrDefault(SettingKeys.Translation.HarnessHumanize) != "false";
+                _logger.LogInformation(
+                    "Using translation harness (review: true, humanize: {humanize}) for content translation request {RequestId} with {lineCount} lines from {sourceLanguage} to {targetLanguage}",
+                    humanize, translationRequest.Id, translateAbleContent.Lines.Count,
+                    translateAbleContent.SourceLanguage, translateAbleContent.TargetLanguage);
+
+                var harness = new TranslationHarness(_logger, _termLookup);
+                await harness.TranslateSubtitles(
+                    subtitleItems,
+                    translationRequest,
+                    (IChatCompletionService)harnessEntry.Service,
+                    harnessEntry.Name,
+                    pair,
+                    stripSubtitleFormatting,
+                    preserveLineBreaks,
+                    mediaContext,
+                    humanize,
+                    _progressService,
+                    cancellationToken);
+
+                cancellationToken.ThrowIfCancellationRequested();
+                results = subtitleItems.Select(subtitle => new BatchTranslatedLine
+                {
+                    Position = subtitle.Position,
+                    Line = string.Join(" ", subtitle.TranslatedLines)
+                }).ToArray();
+
+                _logger.LogInformation("Harness translation completed. Processed {resultCount} translated lines", results.Length);
+                await HandleAsyncTranslationCompletion(translationRequest, serviceType, translationService, results, cancellationToken);
+                return results;
+            }
+            else if (settings[SettingKeys.Translation.UseBatchTranslation] == "true"
                 && translateAbleContent.Lines.Count > 1
                 && services.Any(e => e.Service is IBatchTranslationService))
             {

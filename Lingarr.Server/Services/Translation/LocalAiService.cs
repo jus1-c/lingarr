@@ -1,4 +1,5 @@
-﻿using System.Net;
+﻿using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -232,7 +233,7 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         {
             try
             {
-                return await SendConversationAsync(bodyJson, retry.Token);
+                return await SendConversationAsync(bodyJson, messages.Count, retry.Token);
             }
             catch (TranslationResponseException ex)
             {
@@ -266,8 +267,12 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         throw new TranslationException("Harness completion failed after maximum retry attempts.");
     }
 
-    private async Task<string> SendConversationAsync(string bodyJson, CancellationToken cancellationToken)
+    private async Task<string> SendConversationAsync(
+        string bodyJson,
+        int messageCount,
+        CancellationToken cancellationToken)
     {
+        var stopwatch = Stopwatch.StartNew();
         var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
         var response = await _httpClient.PostAsync(_endpoint, content, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -290,10 +295,19 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         var chatResponse = JsonSerializer.Deserialize<ChatResponse>(responseBody);
         if (chatResponse?.Choices == null || chatResponse.Choices.Count == 0)
         {
+            _logger.LogDebug(
+                "Harness completion returned an invalid or empty response (messages={MessageCount}, elapsedMs={ElapsedMs}): {Preview}",
+                messageCount, stopwatch.ElapsedMilliseconds, Preview(responseBody));
             throw new TranslationResponseException("Invalid or empty response from chat API.");
         }
 
         var choice = chatResponse.Choices[0];
+        var usage = chatResponse.Usage;
+        _logger.LogDebug(
+            "Harness completion: messages={MessageCount}, requestChars={RequestChars}, elapsedMs={ElapsedMs}, finishReason={FinishReason}, promptTokens={PromptTokens}, completionTokens={CompletionTokens}, totalTokens={TotalTokens}, cachedTokens={CachedTokens}",
+            messageCount, bodyJson.Length, stopwatch.ElapsedMilliseconds, choice.FinishReason,
+            usage?.PromptTokens, usage?.CompletionTokens, usage?.TotalTokens,
+            usage?.PromptTokensDetails?.CachedTokens);
         if (string.Equals(choice.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
         {
             throw new TranslationOutputTruncatedException(
@@ -301,6 +315,12 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         }
 
         return choice.Message.Content;
+    }
+
+    private static string Preview(string value)
+    {
+        var singleLine = value.Replace('\r', ' ').Replace('\n', ' ');
+        return singleLine.Length <= 300 ? singleLine : singleLine[..300] + "...";
     }
 
     private static bool IsContextLengthError(HttpStatusCode statusCode, string content)
