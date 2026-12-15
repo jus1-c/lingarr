@@ -8,12 +8,13 @@ using Lingarr.Contracts.Translation;
 using Lingarr.Core.Configuration;
 using Lingarr.Server.Exceptions;
 using Lingarr.Server.Interfaces.Services;
+using Lingarr.Server.Interfaces.Services.Translation;
 using Lingarr.Server.Models.Integrations.Translation;
 using Lingarr.Server.Services.Translation.Base;
 
 namespace Lingarr.Server.Services.Translation;
 
-public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTranslationService, IProofreadService
+public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTranslationService, IProofreadService, IChatCompletionService
 {
     private readonly HttpClient _httpClient;
     private readonly IRequestTemplateService _requestTemplateService;
@@ -196,6 +197,60 @@ public class LocalAiService : BaseLanguageService, ITranslationService, IBatchTr
         }
 
         throw new TranslationException("Translation failed after maximum retry attempts.");
+    }
+
+    /// <inheritdoc />
+    public async Task<string> CompleteAsync(
+        string systemPrompt,
+        string userPrompt,
+        string sourceLanguage,
+        string targetLanguage,
+        CancellationToken cancellationToken)
+    {
+        await InitializeAsync(sourceLanguage, targetLanguage);
+
+        var replacements = new Dictionary<string, string>(_replacements)
+        {
+            ["model"] = _model!,
+            ["systemPrompt"] = systemPrompt,
+            ["userMessage"] = userPrompt
+        };
+        using var retry = new CancellationTokenSource();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, retry.Token);
+
+        var delay = _retryDelay;
+        for (var attempt = 1; attempt <= _maxRetries; attempt++)
+        {
+            try
+            {
+                return await CompleteWithLocalAiApi(replacements, retry.Token);
+            }
+            catch (TranslationResponseException ex)
+            {
+                if (attempt == _maxRetries)
+                {
+                    _logger.LogError(ex, "Too many requests. Max retries exhausted for harness completion.");
+                    throw new TranslationException("Too many requests. Retry limit reached.", ex);
+                }
+
+                await Task.Delay(delay, linked.Token).ConfigureAwait(false);
+                delay = TimeSpan.FromTicks(delay.Ticks * _retryDelayMultiplier);
+                _logger.LogWarning(
+                    "LocalAI harness request failed. Retrying in {Delay}... (Attempt {Attempt}/{MaxRetries})",
+                    delay, attempt, _maxRetries);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error during harness completion attempt {Attempt}", attempt);
+                throw new TranslationException("Unexpected error occurred during harness completion.", ex);
+            }
+        }
+
+        throw new TranslationException("Harness completion failed after maximum retry attempts.");
     }
 
     /// <inheritdoc />

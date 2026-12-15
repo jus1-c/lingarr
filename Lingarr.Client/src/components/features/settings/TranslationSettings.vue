@@ -31,6 +31,31 @@
                     @update:validation="(val) => (isValid.maxBatchSize = val)" />
             </template>
 
+            <template v-if="supportsHarness">
+                <div class="flex flex-col space-x-2">
+                    <span class="font-semibold">Smart translation harness</span>
+                    Build a glossary, translate in 50-cue chunks, then review with Humanize-style
+                    editing. Requires the LocalAI provider.
+                </div>
+                <ToggleButton v-model="harnessEnabled">
+                    <span class="text-sm font-medium text-primary-content">
+                        {{ harnessEnabled == 'true' ? 'Enabled' : 'Disabled' }}
+                    </span>
+                </ToggleButton>
+
+                <template v-if="harnessEnabled == 'true'">
+                    <div class="flex flex-col space-x-2">
+                        <span class="font-semibold">Humanize review</span>
+                        Rewrite stiff or literal dialogue so it sounds like a native speaker.
+                    </div>
+                    <ToggleButton v-model="harnessHumanize">
+                        <span class="text-sm font-medium text-primary-content">
+                            {{ harnessHumanize == 'true' ? 'Enabled' : 'Disabled' }}
+                        </span>
+                    </ToggleButton>
+                </template>
+            </template>
+
             <div class="flex flex-col space-x-2">
                 <span class="font-semibold">Request timeout:</span>
                 Maximum time in minutes to wait for a single request to the translation service.
@@ -98,6 +123,10 @@ const supportsBatchTranslation = computed(() =>
     )
 )
 
+const supportsHarness = computed(() =>
+    translationServiceStore.getServices.some((service) => service.provider === 'localai')
+)
+
 onMounted(async () => {
     try {
         await translationServiceStore.loadServices()
@@ -118,6 +147,22 @@ const maxBatchSize = computed({
     get: (): string => settingsStore.getSetting(SETTINGS.MAX_BATCH_SIZE) as string,
     set: (newValue: string): void => {
         settingsStore.updateSetting(SETTINGS.MAX_BATCH_SIZE, newValue, isValid.maxBatchSize)
+        saveNotification.value?.show()
+    }
+})
+
+const harnessEnabled = computed({
+    get: (): string => settingsStore.getSetting(SETTINGS.TRANSLATION_HARNESS_ENABLED) as string,
+    set: (newValue: string): void => {
+        settingsStore.updateSetting(SETTINGS.TRANSLATION_HARNESS_ENABLED, newValue, true)
+        saveNotification.value?.show()
+    }
+})
+
+const harnessHumanize = computed({
+    get: (): string => settingsStore.getSetting(SETTINGS.TRANSLATION_HARNESS_HUMANIZE) as string,
+    set: (newValue: string): void => {
+        settingsStore.updateSetting(SETTINGS.TRANSLATION_HARNESS_HUMANIZE, newValue, true)
         saveNotification.value?.show()
     }
 })

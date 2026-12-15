@@ -37,6 +37,8 @@ export const SETTINGS = {
     AI_CONTEXT_USE_TRANSLATED: 'ai_context_use_translated',
     USE_BATCH_TRANSLATION: 'use_batch_translation',
     MAX_BATCH_SIZE: 'max_batch_size',
+    TRANSLATION_HARNESS_ENABLED: 'translation_harness_enabled',
+    TRANSLATION_HARNESS_HUMANIZE: 'translation_harness_humanize',
     USE_SUBTITLE_TAGGING: 'use_subtitle_tagging',
     REMOVE_LANGUAGE_TAG: 'remove_language_tag',
     SUBTITLE_TAG: 'subtitle_tag',
@@ -97,6 +99,8 @@ export interface ISettings {
     ai_context_use_translated: string
     use_batch_translation: string
     max_batch_size: string
+    translation_harness_enabled: string
+    translation_harness_humanize: string
     use_subtitle_tagging: string
     remove_language_tag: string
     subtitle_tag: string

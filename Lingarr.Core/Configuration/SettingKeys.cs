@@ -106,6 +106,8 @@ public static class SettingKeys
         public const string AddTranslatorInfo = "add_translator_info";
         public const string UseBatchTranslation = "use_batch_translation";
         public const string MaxBatchSize = "max_batch_size";
+        public const string HarnessEnabled = "translation_harness_enabled";
+        public const string HarnessHumanize = "translation_harness_humanize";
         public const string UseSubtitleTagging = "use_subtitle_tagging";
         public const string RemoveLanguageTag = "remove_language_tag";
         public const string SubtitleTag = "subtitle_tag";

@@ -190,6 +190,7 @@ public static class ServiceCollectionExtensions
         builder.Services.AddScoped<ITranslationServiceInstanceService, TranslationServiceInstanceService>();
         builder.Services.AddSingleton<LanguageCodeService>();
         builder.Services.AddSingleton<IRequestTemplateService, RequestTemplateService>();
+        builder.Services.AddHttpClient<ITermLookupService, WikipediaTermLookupService>();
 
         // Register manifests
         builder.Services.AddSingleton<IPluginManifest, AnthropicPluginManifest>();

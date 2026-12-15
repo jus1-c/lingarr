@@ -222,6 +222,26 @@ public class LocalAiServiceTests
     private static HttpResponseMessage GenerateResponse(string translatedJson) =>
         JsonResponse(new { model = "gemma4:e4b", response = translatedJson, done = true });
 
+    [Fact]
+    public async Task CompleteAsync_SendsProvidedSystemAndUserPrompts()
+    {
+        UseSettings(ChatEndpoint);
+        var bodies = CaptureRequestBodies(() => ChatResponse("""{"ok":true}"""));
+
+        var result = await _service.CompleteAsync(
+            "CUSTOM SYSTEM", "CUSTOM USER", "ja", "vi", CancellationToken.None);
+
+        Assert.Equal("""{"ok":true}""", result);
+        using var request = JsonDocument.Parse(Assert.Single(bodies));
+        Assert.Equal("gemma4:e4b", request.RootElement.GetProperty("model").GetString());
+        Assert.Equal(
+            "CUSTOM SYSTEM",
+            request.RootElement.GetProperty("messages")[0].GetProperty("content").GetString());
+        Assert.Equal(
+            "CUSTOM USER",
+            request.RootElement.GetProperty("messages")[1].GetProperty("content").GetString());
+    }
+
     private static HttpResponseMessage ChatResponse(string translatedJson) =>
         JsonResponse(new { choices = new[] { new { message = new { content = translatedJson } } } });
 

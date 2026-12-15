@@ -10,6 +10,7 @@ using Lingarr.Server.Interfaces.Services;
 using Lingarr.Server.Interfaces.Services.Translation;
 using Lingarr.Server.Models.FileSystem;
 using Lingarr.Server.Services;
+using Lingarr.Server.Services.Translation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi.Extensions;
 using SubtitleValidationOptions = Lingarr.Server.Models.SubtitleValidationOptions;
@@ -30,6 +31,7 @@ public class TranslationJob
     private readonly ITranslationRequestService _translationRequestService;
     private readonly ITranslationRequestEventService _eventService;
     private readonly IMediaContextBuilder _mediaContextBuilder;
+    private readonly ITermLookupService _termLookup;
 
     public TranslationJob(
         ILogger<TranslationJob> logger,
@@ -43,7 +45,8 @@ public class TranslationJob
         ITranslationServiceInstanceService translationServiceInstanceService,
         ITranslationRequestService translationRequestService,
         ITranslationRequestEventService eventService,
-        IMediaContextBuilder mediaContextBuilder)
+        IMediaContextBuilder mediaContextBuilder,
+        ITermLookupService termLookup)
     {
         _logger = logger;
         _settings = settings;
@@ -57,6 +60,7 @@ public class TranslationJob
         _translationRequestService = translationRequestService;
         _eventService = eventService;
         _mediaContextBuilder = mediaContextBuilder;
+        _termLookup = termLookup;
     }
 
     [AutomaticRetry(Attempts = 0)]
@@ -113,6 +117,8 @@ public class TranslationJob
                 SettingKeys.Translation.AiContextUseTranslated,
                 SettingKeys.Translation.UseBatchTranslation,
                 SettingKeys.Translation.MaxBatchSize,
+                SettingKeys.Translation.HarnessEnabled,
+                SettingKeys.Translation.HarnessHumanize,
                 SettingKeys.Translation.RemoveLanguageTag,
                 SettingKeys.Translation.UseSubtitleTagging,
                 SettingKeys.Translation.SubtitleTag
@@ -217,7 +223,37 @@ public class TranslationJob
             }
 
             List<SubtitleItem> translatedSubtitles;
-            if (settings[SettingKeys.Translation.UseBatchTranslation] == "true"
+            var harnessEntry = services.FirstOrDefault(entry => entry.Service is IChatCompletionService);
+            if (settings[SettingKeys.Translation.HarnessEnabled] == "true" && harnessEntry != null)
+            {
+                var pair = await harnessEntry.Service.GetLanguagePair(
+                    request.SourceLanguage, request.TargetLanguage, cancellationToken);
+                if (pair == null)
+                {
+                    throw new TranslationException(
+                        $"No translation service supports the harness language pair {request.SourceLanguage}->{request.TargetLanguage}.");
+                }
+
+                _logger.LogInformation(
+                    "Using translation harness (review: true, humanize: {humanize}) for subtitle: {filePath}",
+                    settings[SettingKeys.Translation.HarnessHumanize] != "false",
+                    translationRequest.SubtitleToTranslate);
+
+                var harness = new TranslationHarness(_logger, _termLookup);
+                translatedSubtitles = await harness.TranslateSubtitles(
+                    subtitles,
+                    request,
+                    (IChatCompletionService)harnessEntry.Service,
+                    harnessEntry.Name,
+                    pair,
+                    stripSubtitleFormatting,
+                    preserveLineBreaks,
+                    mediaContext,
+                    settings[SettingKeys.Translation.HarnessHumanize] != "false",
+                    _progressService,
+                    cancellationToken);
+            }
+            else if (settings[SettingKeys.Translation.UseBatchTranslation] == "true"
                 && services.Any(entry => entry.Service is IBatchTranslationService))
             {
                 var maxSize = int.TryParse(settings[SettingKeys.Translation.MaxBatchSize],
