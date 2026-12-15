@@ -1,0 +1,125 @@
+name: Fork Release
+
+# Fork-only: keeps main in step with upstream, tests it, then publishes a
+# multi-arch image to GHCR. Upstream files are left untouched so daily syncs
+# do not conflict.
+
+on:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      promote_stable:
+        description: Also tag the image as :stable
+        type: boolean
+        default: false
+      skip_sync:
+        description: Build the selected branch without syncing upstream
+        type: boolean
+        default: false
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  BUILD_REF: ${{ inputs.skip_sync && github.ref_name || 'main' }}
+
+jobs:
+  sync:
+    name: Sync upstream main
+    if: github.event_name != 'push' && inputs.skip_sync != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/lingarr-translate/lingarr.git
+          git fetch --no-tags upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "main is already up to date with upstream"
+            exit 0
+          fi
+          git merge --no-edit upstream/main
+          git push origin HEAD:main
+
+  verify:
+    name: Test
+    needs: [ sync ]
+    if: always() && !cancelled() && (needs.sync.result == 'success' || needs.sync.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BUILD_REF }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Test
+        run: dotnet test Lingarr.slnx --configuration Release --filter "Category!=Integration"
+
+  build:
+    name: Build and push image
+    needs: [ verify ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BUILD_REF }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: tags
+        run: |
+          short="$(git rev-parse --short HEAD)"
+          tags="${IMAGE}:sha-${short}"
+          if [ "${BUILD_REF}" = "main" ]; then
+            tags="${tags},${IMAGE}:main"
+          fi
+          if [ "${{ inputs.promote_stable }}" = "true" ]; then
+            tags="${tags},${IMAGE}:stable"
+          fi
+          echo "versions=${tags}" >> "$GITHUB_OUTPUT"
+          echo "${tags}"
+
+      - name: Build and push multi-platform image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Lingarr.Server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.versions }}
+          build-args: |
+            BUILD_CONFIGURATION=Release
+            VERSION=0.0.0-dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
