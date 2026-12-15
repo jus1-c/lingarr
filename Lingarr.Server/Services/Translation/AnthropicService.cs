@@ -123,12 +123,25 @@ public class AnthropicService : BaseLanguageService, ITranslationService, IBatch
     }
 
     /// <inheritdoc />
-    public override async Task<string> TranslateAsync(
+    public override Task<string> TranslateAsync(
         string text,
         string sourceLanguage,
         string targetLanguage,
         List<string>? contextLinesBefore, 
         List<string>? contextLinesAfter, 
+        CancellationToken cancellationToken)
+        => TranslateWithMediaContextAsync(
+            text, sourceLanguage, targetLanguage, contextLinesBefore, contextLinesAfter,
+            mediaContext: null, cancellationToken);
+
+    /// <inheritdoc />
+    public override async Task<string> TranslateWithMediaContextAsync(
+        string text,
+        string sourceLanguage,
+        string targetLanguage,
+        List<string>? contextLinesBefore, 
+        List<string>? contextLinesAfter, 
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
@@ -141,7 +154,7 @@ public class AnthropicService : BaseLanguageService, ITranslationService, IBatch
         {
             try
             {
-                var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter);
+                var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter, mediaContext);
                 return await CompleteWithAnthropicApi(replacements, linked.Token);
             }
             catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
@@ -297,10 +310,20 @@ public class AnthropicService : BaseLanguageService, ITranslationService, IBatch
     /// <param name="targetLanguage">Target language code</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>Dictionary mapping position to translated content</returns>
-    public async Task<Dictionary<int, string>> TranslateBatchAsync(
+    public Task<Dictionary<int, string>> TranslateBatchAsync(
         List<BatchSubtitleItem> subtitleBatch,
         string sourceLanguage,
         string targetLanguage,
+        CancellationToken cancellationToken)
+        => TranslateBatchWithMediaContextAsync(
+            subtitleBatch, sourceLanguage, targetLanguage, mediaContext: null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<Dictionary<int, string>> TranslateBatchWithMediaContextAsync(
+        List<BatchSubtitleItem> subtitleBatch,
+        string sourceLanguage,
+        string targetLanguage,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
@@ -313,7 +336,7 @@ public class AnthropicService : BaseLanguageService, ITranslationService, IBatch
         {
             try
             {
-                return ValidateAllPositions(subtitleBatch, await TranslateBatchWithAnthropicApi(subtitleBatch, linked.Token));
+                return ValidateAllPositions(subtitleBatch, await TranslateBatchWithAnthropicApi(subtitleBatch, mediaContext, linked.Token));
             }
             catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
             {
@@ -361,6 +384,7 @@ public class AnthropicService : BaseLanguageService, ITranslationService, IBatch
 
     private async Task<Dictionary<int, string>> TranslateBatchWithAnthropicApi(
         List<BatchSubtitleItem> subtitleBatch,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         // Structured outputs instead of a forced tool: newer Claude models reject tool_choice of type 'tool'.
@@ -400,7 +424,7 @@ public class AnthropicService : BaseLanguageService, ITranslationService, IBatch
             }
         };
 
-        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch));
+        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch), mediaContext);
         var bodyJson = _requestTemplateService.BuildRequestBody(_requestTemplate!, replacements);
         var fields = new Dictionary<string, object?>
         {

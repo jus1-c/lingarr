@@ -29,6 +29,7 @@ public class TranslationJob
     private readonly ITranslationServiceInstanceService _translationServiceInstanceService;
     private readonly ITranslationRequestService _translationRequestService;
     private readonly ITranslationRequestEventService _eventService;
+    private readonly IMediaContextBuilder _mediaContextBuilder;
 
     public TranslationJob(
         ILogger<TranslationJob> logger,
@@ -41,7 +42,8 @@ public class TranslationJob
         ITranslationServiceFactory translationServiceFactory,
         ITranslationServiceInstanceService translationServiceInstanceService,
         ITranslationRequestService translationRequestService,
-        ITranslationRequestEventService eventService)
+        ITranslationRequestEventService eventService,
+        IMediaContextBuilder mediaContextBuilder)
     {
         _logger = logger;
         _settings = settings;
@@ -54,6 +56,7 @@ public class TranslationJob
         _translationServiceInstanceService = translationServiceInstanceService;
         _translationRequestService = translationRequestService;
         _eventService = eventService;
+        _mediaContextBuilder = mediaContextBuilder;
     }
 
     [AutomaticRetry(Attempts = 0)]
@@ -90,6 +93,8 @@ public class TranslationJob
 
             _logger.LogInformation("TranslateJob started for subtitle: |Green|{filePath}|/Green|",
                 translationRequest.SubtitleToTranslate);
+            var mediaContext = await _mediaContextBuilder.BuildContext(
+                request.MediaId, request.MediaType, cancellationToken);
             var settings = await _settings.GetSettings([
                 SettingKeys.Translation.FixOverlappingSubtitles,
                 SettingKeys.Translation.StripSubtitleFormatting,
@@ -183,7 +188,8 @@ public class TranslationJob
             }
             var serviceType = instances[0].Provider;
             var translationService = services[0].Service;
-            var translator = new SubtitleTranslationService(services, _logger, _progressService, useTranslatedContext);
+            var translator = new SubtitleTranslationService(
+                services, _logger, _progressService, useTranslatedContext, mediaContext: mediaContext);
             var subtitles = await _subtitleService.ReadSubtitles(request.SubtitleToTranslate);
 
             // subtitle already carries a translation from an earlier prior run.

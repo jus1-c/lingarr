@@ -54,6 +54,8 @@ public class MovieSync : IMovieSync
                 DateAdded = UtcDateTime.Parse(movie.Added),
                 FileName = Path.GetFileNameWithoutExtension(moviePath),
                 Path = Path.GetDirectoryName(moviePath) ?? string.Empty,
+                Overview = movie.Overview,
+                OriginalLanguage = movie.OriginalLanguage?.Name,
                 IncludeInTranslation = defaultInclude
             };
             _dbContext.Movies.Add(movieEntity);
@@ -64,6 +66,8 @@ public class MovieSync : IMovieSync
             movieEntity.DateAdded = UtcDateTime.Parse(movie.Added);
             movieEntity.FileName = Path.GetFileNameWithoutExtension(moviePath);
             movieEntity.Path = Path.GetDirectoryName(moviePath) ?? string.Empty;
+            movieEntity.Overview = movie.Overview;
+            movieEntity.OriginalLanguage = movie.OriginalLanguage?.Name;
         }
 
         _logger.LogInformation("Syncing movie: {MovieId} with Path: {Path}", movie.Id, movieEntity.Path);

@@ -22,4 +22,8 @@ public class RadarrMovie
     public RadarrMovieFile MovieFile { get; set; } = new();
     [JsonPropertyName("images")]
     public List<IntegrationImage>? Images { get; set; } = new();
+    [JsonPropertyName("overview")]
+    public string? Overview { get; set; }
+    [JsonPropertyName("originalLanguage")]
+    public IntegrationLanguage? OriginalLanguage { get; set; }
 }

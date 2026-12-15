@@ -33,6 +33,17 @@ public abstract class BaseTranslationService : ITranslationService
         CancellationToken cancellationToken);
 
     /// <inheritdoc />
+    public virtual Task<string> TranslateWithMediaContextAsync(
+        string text,
+        string sourceLanguage,
+        string targetLanguage,
+        List<string>? contextLinesBefore,
+        List<string>? contextLinesAfter,
+        string? mediaContext,
+        CancellationToken cancellationToken)
+        => TranslateAsync(text, sourceLanguage, targetLanguage, contextLinesBefore, contextLinesAfter, cancellationToken);
+
+    /// <inheritdoc />
     public abstract Task<List<SourceLanguage>> GetLanguages();
 
     /// <inheritdoc />

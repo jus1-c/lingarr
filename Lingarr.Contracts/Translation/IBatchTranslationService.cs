@@ -17,4 +17,17 @@ public interface IBatchTranslationService
         string sourceLanguage,
         string targetLanguage,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Translates multiple subtitle lines with optional media context available to prompt
+    /// templates as {mediaContext}. Providers that do not override this keep using
+    /// <see cref="TranslateBatchAsync"/>.
+    /// </summary>
+    Task<Dictionary<int, string>> TranslateBatchWithMediaContextAsync(
+        List<BatchSubtitleItem> subtitleBatch,
+        string sourceLanguage,
+        string targetLanguage,
+        string? mediaContext,
+        CancellationToken cancellationToken)
+        => TranslateBatchAsync(subtitleBatch, sourceLanguage, targetLanguage, cancellationToken);
 }

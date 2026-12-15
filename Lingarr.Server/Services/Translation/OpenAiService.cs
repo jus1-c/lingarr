@@ -121,12 +121,25 @@ public class OpenAiService : BaseLanguageService, ITranslationService, IBatchTra
     }
 
     /// <inheritdoc />
-    public override async Task<string> TranslateAsync(
+    public override Task<string> TranslateAsync(
         string text,
         string sourceLanguage,
         string targetLanguage,
         List<string>? contextLinesBefore,
         List<string>? contextLinesAfter,
+        CancellationToken cancellationToken)
+        => TranslateWithMediaContextAsync(
+            text, sourceLanguage, targetLanguage, contextLinesBefore, contextLinesAfter,
+            mediaContext: null, cancellationToken);
+
+    /// <inheritdoc />
+    public override async Task<string> TranslateWithMediaContextAsync(
+        string text,
+        string sourceLanguage,
+        string targetLanguage,
+        List<string>? contextLinesBefore,
+        List<string>? contextLinesAfter,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
@@ -139,7 +152,7 @@ public class OpenAiService : BaseLanguageService, ITranslationService, IBatchTra
         {
             try
             {
-                var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter);
+                var replacements = GetReplacements(_model!, text, contextLinesBefore, contextLinesAfter, mediaContext);
                 return await CompleteWithOpenAiApi(replacements, linked.Token);
             }
             catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
@@ -267,10 +280,20 @@ public class OpenAiService : BaseLanguageService, ITranslationService, IBatchTra
     /// <param name="targetLanguage">Target language code</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>Dictionary mapping position to translated content</returns>
-    public async Task<Dictionary<int, string>> TranslateBatchAsync(
+    public Task<Dictionary<int, string>> TranslateBatchAsync(
         List<BatchSubtitleItem> subtitleBatch,
         string sourceLanguage,
         string targetLanguage,
+        CancellationToken cancellationToken)
+        => TranslateBatchWithMediaContextAsync(
+            subtitleBatch, sourceLanguage, targetLanguage, mediaContext: null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<Dictionary<int, string>> TranslateBatchWithMediaContextAsync(
+        List<BatchSubtitleItem> subtitleBatch,
+        string sourceLanguage,
+        string targetLanguage,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         await InitializeAsync(sourceLanguage, targetLanguage);
@@ -283,7 +306,7 @@ public class OpenAiService : BaseLanguageService, ITranslationService, IBatchTra
         {
             try
             {
-                return ValidateAllPositions(subtitleBatch, await TranslateBatchWithOpenAiApi(subtitleBatch, linked.Token));
+                return ValidateAllPositions(subtitleBatch, await TranslateBatchWithOpenAiApi(subtitleBatch, mediaContext, linked.Token));
             }
             catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
             {
@@ -331,6 +354,7 @@ public class OpenAiService : BaseLanguageService, ITranslationService, IBatchTra
 
     private async Task<Dictionary<int, string>> TranslateBatchWithOpenAiApi(
         List<BatchSubtitleItem> subtitleBatch,
+        string? mediaContext,
         CancellationToken cancellationToken)
     {
         var requestUrl = $"{_endpoint}chat/completions";
@@ -374,7 +398,7 @@ public class OpenAiService : BaseLanguageService, ITranslationService, IBatchTra
             }
         };
 
-        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch));
+        var replacements = GetBatchReplacements(_model!, JsonSerializer.Serialize(subtitleBatch), mediaContext);
         var bodyJson = _requestTemplateService.BuildRequestBody(_requestTemplate!, replacements);
         bodyJson = _requestTemplateService.SetRequestFields(bodyJson, new Dictionary<string, object?>
         {

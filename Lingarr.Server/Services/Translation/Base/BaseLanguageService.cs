@@ -54,14 +54,16 @@ public abstract class BaseLanguageService : BaseTranslationService
         string model,
         string lineToTranslate,
         List<string>? contextLinesBefore,
-        List<string>? contextLinesAfter)
+        List<string>? contextLinesAfter,
+        string? mediaContext = null)
     {
         var replacements = new Dictionary<string, string>(_replacements)
         {
             ["model"] = model,
             ["lineToTranslate"] = lineToTranslate,
             ["contextBefore"] = string.Join("\n", contextLinesBefore ?? []),
-            ["contextAfter"] = string.Join("\n", contextLinesAfter ?? [])
+            ["contextAfter"] = string.Join("\n", contextLinesAfter ?? []),
+            ["mediaContext"] = mediaContext ?? string.Empty
         };
         var systemPrompt = ReplacePlaceholders(_prompt, replacements);
         var userMessage = string.IsNullOrEmpty(_userPrompt)
@@ -72,14 +74,15 @@ public abstract class BaseLanguageService : BaseTranslationService
         return replacements;
     }
 
-    protected Dictionary<string, string> GetBatchReplacements(string model, string serializedBatch)
+    protected Dictionary<string, string> GetBatchReplacements(string model, string serializedBatch, string? mediaContext = null)
     {
         var replacements = new Dictionary<string, string>(_replacements)
         {
             ["model"] = model,
             ["lineToTranslate"] = string.Empty,
             ["contextBefore"] = string.Empty,
-            ["contextAfter"] = string.Empty
+            ["contextAfter"] = string.Empty,
+            ["mediaContext"] = mediaContext ?? string.Empty
         };
         replacements["systemPrompt"] = ReplacePlaceholders(_prompt, replacements);
         replacements["userMessage"] = serializedBatch;
@@ -98,7 +101,8 @@ public abstract class BaseLanguageService : BaseTranslationService
             ["translatedLine"] = translatedLine,
             ["lineToTranslate"] = string.Empty,
             ["contextBefore"] = string.Empty,
-            ["contextAfter"] = string.Empty
+            ["contextAfter"] = string.Empty,
+            ["mediaContext"] = string.Empty
         };
         var systemPrompt = ReplacePlaceholders(_proofreadPrompt, replacements);
         var userMessage = string.IsNullOrEmpty(_proofreadUserPrompt)

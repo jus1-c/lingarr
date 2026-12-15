@@ -44,7 +44,8 @@
                             PLACEHOLDER.SOURCE_LANGUAGE,
                             PLACEHOLDER.TARGET_LANGUAGE,
                             PLACEHOLDER.CONTEXT_BEFORE,
-                            PLACEHOLDER.CONTEXT_AFTER
+                            PLACEHOLDER.CONTEXT_AFTER,
+                            PLACEHOLDER.MEDIA_CONTEXT
                         ]"
                         :required-placeholders="['{lineToTranslate}']"
                         @update:validation="(val) => (isUserPromptValid = val)" />
@@ -115,7 +116,11 @@ const useBatchTranslation = computed(
 )
 
 const systemPlaceholders = computed(() => {
-    const items = [PLACEHOLDER.SOURCE_LANGUAGE, PLACEHOLDER.TARGET_LANGUAGE]
+    const items = [
+        PLACEHOLDER.SOURCE_LANGUAGE,
+        PLACEHOLDER.TARGET_LANGUAGE,
+        PLACEHOLDER.MEDIA_CONTEXT
+    ]
     if (useBatchTranslation.value !== 'true') {
         items.push(
             PLACEHOLDER.LINE_TO_TRANSLATE,

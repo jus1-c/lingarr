@@ -61,6 +61,7 @@ public class EpisodeSync : IEpisodeSync
                 SonarrId = episode.Id,
                 EpisodeNumber = episode.EpisodeNumber,
                 Title = episode.Title,
+                Overview = episode.Overview,
                 FileName = Path.GetFileNameWithoutExtension(episodePath),
                 Path = Path.GetDirectoryName(episodePath),
                 Season = season,
@@ -73,6 +74,7 @@ public class EpisodeSync : IEpisodeSync
         {
             episodeEntity.EpisodeNumber = episode.EpisodeNumber;
             episodeEntity.Title = episode.Title;
+            episodeEntity.Overview = episode.Overview;
             episodeEntity.FileName = Path.GetFileNameWithoutExtension(episodePath);
             episodeEntity.Path = Path.GetDirectoryName(episodePath);
             episodeEntity.DateAdded = dateAdded;

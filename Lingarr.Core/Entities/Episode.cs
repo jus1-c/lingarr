@@ -8,6 +8,7 @@ public class Episode : BaseEntity, IMedia
     public required int SonarrId { get; set; }
     public required int EpisodeNumber { get; set; }
     public required string Title { get; set; }
+    public string? Overview { get; set; }
     public string? FileName { get; set; } = string.Empty;
     public string? Path { get; set; } = string.Empty;
     public string? MediaHash { get; set; } = string.Empty;

@@ -37,6 +37,7 @@ public class TranslationRequestService : ITranslationRequestService
     private readonly ISettingService _settingService;
     private readonly ISubtitleService _subtitleService;
     private readonly ITranslationRequestEventService _eventService;
+    private readonly IMediaContextBuilder? _mediaContextBuilder;
     private readonly ILogger<TranslationRequestService> _logger;
     private const string ManualService = "manual";
     private static readonly ConcurrentDictionary<int, CancellationTokenSource> _asyncTranslationJobs = new();
@@ -53,7 +54,8 @@ public class TranslationRequestService : ITranslationRequestService
         ISettingService settingService,
         ISubtitleService subtitleService,
         ITranslationRequestEventService eventService,
-        ILogger<TranslationRequestService> logger)
+        ILogger<TranslationRequestService> logger,
+        IMediaContextBuilder? mediaContextBuilder = null)
     {
         _dbContext = dbContext;
         _hubContext = hubContext;
@@ -67,6 +69,7 @@ public class TranslationRequestService : ITranslationRequestService
         _subtitleService = subtitleService;
         _eventService = eventService;
         _logger = logger;
+        _mediaContextBuilder = mediaContextBuilder;
     }
 
     /// <inheritdoc />
@@ -926,6 +929,10 @@ public class TranslationRequestService : ITranslationRequestService
                 PlaintextLines = new List<string> { item.Line }
             }).ToList();
 
+            var mediaContext = _mediaContextBuilder == null
+                ? null
+                : await _mediaContextBuilder.BuildContext(mediaId, translateAbleContent.MediaType, cancellationToken);
+
             // Process Translation
             if (settings[SettingKeys.Translation.UseBatchTranslation] == "true"
                 && translateAbleContent.Lines.Count > 1
@@ -934,7 +941,7 @@ public class TranslationRequestService : ITranslationRequestService
                 _logger.LogInformation("Processing batch translation request with {lineCount} lines from {sourceLanguage} to {targetLanguage}",
                     translateAbleContent.Lines.Count, translateAbleContent.SourceLanguage, translateAbleContent.TargetLanguage);
 
-                var subtitleTranslator = new SubtitleTranslationService(services, _logger, _progressService);
+                var subtitleTranslator = new SubtitleTranslationService(services, _logger, _progressService, mediaContext: mediaContext);
                 var totalSize = translateAbleContent.Lines.Count;
                 var maxSize = int.TryParse(settings[SettingKeys.Translation.MaxBatchSize], out var batchSize)
                     ? batchSize
@@ -984,7 +991,7 @@ public class TranslationRequestService : ITranslationRequestService
                 // Content lines carry no timing information, so nothing can be stacked: opt out of the
                 // merge that collapses same-timed .ass layers, otherwise every repeated line would be reused.
                 var subtitleTranslator = new SubtitleTranslationService(
-                    services, _logger, _progressService, useTranslatedContext, mergeStackedLines: false);
+                    services, _logger, _progressService, useTranslatedContext, mergeStackedLines: false, mediaContext: mediaContext);
 
                 await subtitleTranslator.TranslateSubtitles(
                     subtitleItems,

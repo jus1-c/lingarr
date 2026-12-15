@@ -18,4 +18,6 @@ public class SonarrEpisode
     public required bool HasFile { get; set; }
     [JsonPropertyName("series")]
     public SonarrShow? Show { get; set; }
+    [JsonPropertyName("overview")]
+    public string? Overview { get; set; }
 }
