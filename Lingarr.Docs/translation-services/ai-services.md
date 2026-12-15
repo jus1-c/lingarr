@@ -93,9 +93,15 @@ Batch translation does not use the user prompt. The batch is sent as the user me
 For subtitle files translated with the LocalAI provider, **Smart translation harness** adds a small review workflow to a normal Translate request. Enable it under Translation Request settings. It runs in place of the regular batch or line-by-line translation path for that request:
 
 1. Build a shared glossary from the subtitle lines and `{mediaContext}`. Obscure names or terms flagged by the model may be looked up on Wikipedia; only the request title and term are sent to the lookup.
-2. Translate the subtitle in chunks of up to 50 cues, giving the model the neighbouring cues and the glossary for continuity.
+2. Translate the subtitle in chunks of up to 50 cues inside one continuous chat session. Every request carries the earlier research, drafts, reviews and decisions, so later chunks stay consistent with what the model already wrote.
 3. Review the draft against the source and nearby cues. When **Humanize review** is enabled, the review also rewrites stiff or literal dialogue so it sounds natural in the target language while keeping meaning, names, address terms, and tone.
-4. Keep the draft when a review response is missing, invalid, or contains unknown or empty cue positions, then write the validated translations with Lingarr's normal subtitle writer.
+4. Keep the draft when a review response is missing, invalid, or contains unknown or empty cue positions.
+5. Run one final review over the whole file, which may still fix earlier cues.
+6. Validate that every cue has a translation, then write one complete subtitle file with Lingarr's normal writer.
+
+If the provider reports a context overflow, the harness compacts the session to its glossary and accepted translations and continues the same job. If a response is cut off at the output limit, it retries the cues in smaller pieces.
+
+The session lives in the Lingarr process memory for that job only. Lingarr does not persist the transcript, and a restarted or cancelled job starts the file again from the beginning.
 
 The harness is opt-in and currently requires the LocalAI provider. If the provider does not implement raw chat completion, Lingarr falls back to its regular translation path. `{mediaContext}` is included in every harness prompt when stored media metadata is available.
 

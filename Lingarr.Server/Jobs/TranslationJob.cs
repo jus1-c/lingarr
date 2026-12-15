@@ -197,10 +197,15 @@ public class TranslationJob
             var translator = new SubtitleTranslationService(
                 services, _logger, _progressService, useTranslatedContext, mediaContext: mediaContext);
             var subtitles = await _subtitleService.ReadSubtitles(request.SubtitleToTranslate);
+            var harnessEntry = services.FirstOrDefault(entry => entry.Service is IChatCompletionService);
+            var useHarness = settings[SettingKeys.Translation.HarnessEnabled] == "true" && harnessEntry != null;
 
             // subtitle already carries a translation from an earlier prior run.
             // Group by Position and keep the most recent row in case the same position was used more than once.
-            var persistedLines = (await _dbContext.TranslationRequestLines
+            // Harness sessions are in-memory only; a new harness job starts fresh instead of resuming old rows.
+            var persistedLines = useHarness
+                ? new Dictionary<int, string>()
+                : (await _dbContext.TranslationRequestLines
                     .Where(line => line.TranslationRequestId == request.Id)
                     .Select(line => new { line.Id, line.Position, line.Target })
                     .ToListAsync(cancellationToken))
@@ -223,8 +228,7 @@ public class TranslationJob
             }
 
             List<SubtitleItem> translatedSubtitles;
-            var harnessEntry = services.FirstOrDefault(entry => entry.Service is IChatCompletionService);
-            if (settings[SettingKeys.Translation.HarnessEnabled] == "true" && harnessEntry != null)
+            if (useHarness && harnessEntry != null)
             {
                 var pair = await harnessEntry.Service.GetLanguagePair(
                     request.SourceLanguage, request.TargetLanguage, cancellationToken);

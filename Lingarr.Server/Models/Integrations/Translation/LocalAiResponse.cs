@@ -24,6 +24,9 @@ public class ChatChoice
 {
     [JsonPropertyName("message")] 
     public ChatMessage Message { get; set; } = new();
+
+    [JsonPropertyName("finish_reason")]
+    public string? FinishReason { get; set; }
 }
 
 public class ChatMessage

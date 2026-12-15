@@ -7,10 +7,12 @@ using System.Threading.Tasks;
 using Lingarr.Contracts.Models;
 using Lingarr.Core.Entities;
 using Lingarr.Core.Enum;
+using Lingarr.Server.Exceptions;
 using Lingarr.Server.Interfaces.Services;
 using Lingarr.Server.Interfaces.Services.Translation;
 using Lingarr.Server.Models;
 using Lingarr.Server.Models.FileSystem;
+using Lingarr.Server.Models.RequestTemplates;
 using Lingarr.Server.Services.Translation;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -47,31 +49,14 @@ public class TranslationHarnessTests
         Enumerable.Range(1, count).Select(i => Subtitle(i, $"source {i}")).ToList();
 
     [Fact]
-    public async Task TranslateSubtitles_AppliesReviewedEditsAndEmitsFinalLines()
+    public async Task TranslateSubtitles_SharesOneSessionAcrossChunksAndEmitsFinalLinesOnce()
     {
-        var chat = new FakeChat((system, _) =>
-        {
-            if (system.Contains("translation glossary", StringComparison.OrdinalIgnoreCase))
-            {
-                return """{"terms":[{"term":"ハルヒ","rendering":"Haruhi","notes":"","needs_lookup":false}]}""";
-            }
-
-            if (system.Contains("reviewing a subtitle translation", StringComparison.OrdinalIgnoreCase))
-            {
-                return """{"edits":[{"position":2,"line":"Tạm biệt nhé."}]}""";
-            }
-
-            return """{"translations":[{"position":1,"line":"Xin chào."},{"position":2,"line":"Tạm biệt."}]}""";
-        });
-        var progress = new Mock<IProgressService>();
-        progress.Setup(p => p.EmitLines(It.IsAny<TranslationRequest>(), It.IsAny<List<TranslatedLineData>>()))
-            .Returns(Task.CompletedTask);
-        progress.Setup(p => p.Emit(It.IsAny<TranslationRequest>(), It.IsAny<int>()))
-            .Returns(Task.CompletedTask);
+        var chat = new FakeChat(StandardResponder);
+        var progress = NewProgress();
         var harness = new TranslationHarness(NullLogger.Instance);
 
         var result = await harness.TranslateSubtitles(
-            [Subtitle(1, "こんにちは"), Subtitle(2, "さようなら")],
+            Subtitles(52),
             NewRequest(),
             chat,
             "LocalAI",
@@ -83,43 +68,129 @@ public class TranslationHarnessTests
             progress.Object,
             CancellationToken.None);
 
-        Assert.Equal(["Xin chào."], result[0].TranslatedLines);
-        Assert.Equal(["Tạm biệt nhé."], result[1].TranslatedLines);
-        Assert.Contains(chat.Calls, call => call.System.Contains("Humanize pass"));
+        var drafts = chat.Calls
+            .Where(call => LastTask(call) == "translate_chunk")
+            .ToList();
+        Assert.Equal(2, drafts.Count);
+        Assert.True(drafts[1].Count > drafts[0].Count);
+        Assert.Contains(
+            drafts[1],
+            message => message.Role == "assistant" && message.Content.Contains("\"translations\""));
+        Assert.Equal("vi 52", result[51].TranslatedLines.Single());
         progress.Verify(p => p.EmitLines(
             It.IsAny<TranslationRequest>(),
-            It.Is<List<TranslatedLineData>>(lines =>
-                lines.Count == 2 &&
-                lines.Single(line => line.Position == 2).Target == "Tạm biệt nhé.")),
-            Times.Once);
+            It.Is<List<TranslatedLineData>>(lines => lines.Count == 52)), Times.Once);
     }
 
     [Fact]
-    public async Task TranslateSubtitles_UsesFiftyCueChunksAndNeighborContext()
+    public async Task TranslateSubtitles_FinalReviewCanFixEarlierChunk()
     {
-        var draftPayloads = new List<JsonDocument>();
-        var chat = new FakeChat((system, user) =>
+        var chat = new FakeChat((messages, _) =>
         {
-            if (system.Contains("translation glossary", StringComparison.OrdinalIgnoreCase))
+            var task = LastTask(messages);
+            if (task == "final_review")
             {
-                return """{"terms":[]}""";
+                return """{"edits":[{"position":1,"line":"Sửa cuối"}]}""";
             }
 
-            if (system.Contains("reviewing a subtitle translation", StringComparison.OrdinalIgnoreCase))
+            return StandardResponder(messages);
+        });
+        var progress = NewProgress();
+        var harness = new TranslationHarness(NullLogger.Instance);
+
+        var result = await harness.TranslateSubtitles(
+            [Subtitle(1, "一"), Subtitle(2, "二")],
+            NewRequest(),
+            chat,
+            "LocalAI",
+            Pair(),
+            stripSubtitleFormatting: false,
+            preserveLineBreaks: false,
+            mediaContext: null,
+            humanize: true,
+            progress.Object,
+            CancellationToken.None);
+
+        Assert.Equal(["Sửa cuối"], result[0].TranslatedLines);
+        progress.Verify(p => p.EmitLines(
+            It.IsAny<TranslationRequest>(),
+            It.Is<List<TranslatedLineData>>(lines =>
+                lines.Single(line => line.Position == 1).Target == "Sửa cuối")), Times.Once);
+    }
+
+    [Fact]
+    public async Task TranslateSubtitles_TruncatedDraftHalvesChunkAndRetries()
+    {
+        var draftSizes = new List<int>();
+        var truncated = false;
+        var chat = new FakeChat((messages, _) =>
+        {
+            if (LastTask(messages) != "translate_chunk")
             {
-                return """{"edits":[]}""";
+                return StandardResponder(messages);
             }
 
-            draftPayloads.Add(JsonDocument.Parse(user));
-            using var doc = JsonDocument.Parse(user);
-            var translations = doc.RootElement.GetProperty("lines").EnumerateArray()
-                .Select(item => new
-                {
-                    position = item.GetProperty("position").GetInt32(),
-                    line = "vi " + item.GetProperty("position").GetInt32()
-                })
-                .ToList();
+            var document = ParseLastTask(messages);
+            var cues = document.RootElement.GetProperty("cues").EnumerateArray().ToList();
+            draftSizes.Add(cues.Count);
+            if (!truncated)
+            {
+                truncated = true;
+                throw new TranslationOutputTruncatedException("output cut");
+            }
+
+            var translations = cues.Select(cue => new
+            {
+                position = cue.GetProperty("position").GetInt32(),
+                line = "vi " + cue.GetProperty("position").GetInt32()
+            }).ToList();
             return JsonSerializer.Serialize(new { translations });
+        });
+        var harness = new TranslationHarness(NullLogger.Instance);
+
+        var result = await harness.TranslateSubtitles(
+            Subtitles(4),
+            NewRequest(),
+            chat,
+            "LocalAI",
+            Pair(),
+            stripSubtitleFormatting: false,
+            preserveLineBreaks: false,
+            mediaContext: null,
+            humanize: false,
+            progressService: null,
+            CancellationToken.None);
+
+        Assert.Equal(4, draftSizes[0]);
+        Assert.True(draftSizes[1] <= 2);
+        Assert.All(result, subtitle => Assert.StartsWith("vi ", subtitle.TranslatedLines.Single()));
+    }
+
+    [Fact]
+    public async Task TranslateSubtitles_ContextErrorCompactsSessionAndKeepsCompletedTranslations()
+    {
+        var failedOnce = false;
+        var compactedDraftContents = new List<string>();
+        var chat = new FakeChat((messages, _) =>
+        {
+            if (LastTask(messages) == "translate_chunk")
+            {
+                var document = ParseLastTask(messages);
+                var positions = document.RootElement.GetProperty("positions")
+                    .EnumerateArray().Select(item => item.GetInt32()).ToList();
+                if (positions.Contains(51) && !failedOnce)
+                {
+                    failedOnce = true;
+                    throw new TranslationContextException("context too long");
+                }
+
+                if (messages.Any(message => message.Content.Contains("CONTEXT COMPACTED")))
+                {
+                    compactedDraftContents.Add(string.Join("\n", messages.Select(message => message.Content)));
+                }
+            }
+
+            return StandardResponder(messages);
         });
         var harness = new TranslationHarness(NullLogger.Instance);
 
@@ -136,37 +207,17 @@ public class TranslationHarnessTests
             progressService: null,
             CancellationToken.None);
 
-        Assert.Equal(2, draftPayloads.Count);
-        Assert.Equal(50, draftPayloads[0].RootElement.GetProperty("lines").GetArrayLength());
-        Assert.Equal(
-            [51, 52],
-            draftPayloads[0].RootElement.GetProperty("contextAfter").EnumerateArray()
-                .Select(item => item.GetProperty("position").GetInt32()).ToArray());
-        Assert.Equal(2, draftPayloads[1].RootElement.GetProperty("lines").GetArrayLength());
-        Assert.Equal(
-            [48, 49, 50],
-            draftPayloads[1].RootElement.GetProperty("contextBefore").EnumerateArray()
-                .Select(item => item.GetProperty("position").GetInt32()).ToArray());
+        Assert.NotEmpty(compactedDraftContents);
+        Assert.Contains("vi 1", compactedDraftContents[0]);
         Assert.Equal("vi 52", result[51].TranslatedLines.Single());
     }
 
     [Fact]
-    public async Task TranslateSubtitles_InvalidReviewEditsKeepDraft()
+    public async Task TranslateSubtitles_InvalidReviewEditsKeepDraftAndContinue()
     {
-        var chat = new FakeChat((system, _) =>
-        {
-            if (system.Contains("translation glossary", StringComparison.OrdinalIgnoreCase))
-            {
-                return """{"terms":[]}""";
-            }
-
-            if (system.Contains("reviewing a subtitle translation", StringComparison.OrdinalIgnoreCase))
-            {
-                return """{"edits":[{"position":999,"line":"Sai"}]}""";
-            }
-
-            return """{"translations":[{"position":1,"line":"Bản nháp"}]}""";
-        });
+        var chat = new FakeChat((messages, _) => LastTask(messages) == "review_chunk"
+            ? """{"edits":[{"position":999,"line":"Sai"}]}"""
+            : StandardResponder(messages));
         var harness = new TranslationHarness(NullLogger.Instance);
 
         var result = await harness.TranslateSubtitles(
@@ -182,25 +233,20 @@ public class TranslationHarnessTests
             progressService: null,
             CancellationToken.None);
 
-        Assert.Equal(["Bản nháp"], result[0].TranslatedLines);
+        Assert.Equal(["vi 1"], result[0].TranslatedLines);
     }
 
     [Fact]
     public async Task TranslateSubtitles_ReviewFailureKeepsDraft()
     {
-        var chat = new FakeChat((system, _) =>
+        var chat = new FakeChat((messages, _) =>
         {
-            if (system.Contains("translation glossary", StringComparison.OrdinalIgnoreCase))
-            {
-                return """{"terms":[]}""";
-            }
-
-            if (system.Contains("reviewing a subtitle translation", StringComparison.OrdinalIgnoreCase))
+            if (LastTask(messages) == "review_chunk")
             {
                 throw new InvalidOperationException("review failed");
             }
 
-            return """{"translations":[{"position":1,"line":"Bản nháp"}]}""";
+            return StandardResponder(messages);
         });
         var harness = new TranslationHarness(NullLogger.Instance);
 
@@ -217,27 +263,21 @@ public class TranslationHarnessTests
             progressService: null,
             CancellationToken.None);
 
-        Assert.Equal(["Bản nháp"], result[0].TranslatedLines);
+        Assert.Equal(["vi 1"], result[0].TranslatedLines);
     }
 
     [Fact]
     public async Task TranslateSubtitles_HumanizeFlagControlsReviewPrompt()
     {
-        var reviewSystems = new List<string>();
-        var chat = new FakeChat((system, _) =>
+        var reviewContents = new List<string>();
+        var chat = new FakeChat((messages, _) =>
         {
-            if (system.Contains("translation glossary", StringComparison.OrdinalIgnoreCase))
+            if (LastTask(messages) == "review_chunk")
             {
-                return """{"terms":[]}""";
+                reviewContents.Add(messages.Last().Content);
             }
 
-            if (system.Contains("reviewing a subtitle translation", StringComparison.OrdinalIgnoreCase))
-            {
-                reviewSystems.Add(system);
-                return """{"edits":[]}""";
-            }
-
-            return """{"translations":[{"position":1,"line":"Bản dịch"}]}""";
+            return StandardResponder(messages);
         });
         var harness = new TranslationHarness(NullLogger.Instance);
 
@@ -257,29 +297,23 @@ public class TranslationHarnessTests
                 CancellationToken.None);
         }
 
-        Assert.Contains("Humanize pass", reviewSystems[0]);
-        Assert.DoesNotContain("Humanize pass", reviewSystems[1]);
+        Assert.Equal(2, reviewContents.Count);
+        Assert.Contains("Humanize pass", reviewContents[0]);
+        Assert.DoesNotContain("Humanize pass", reviewContents[1]);
     }
 
     [Fact]
     public async Task TranslateSubtitles_LooksUpOnlyFlaggedTerms()
     {
         var lookup = new FakeLookup("Wikipedia snippet about Haruhi");
-        var draftSystems = new List<string>();
-        var chat = new FakeChat((system, _) =>
+        var chat = new FakeChat((messages, _) =>
         {
-            if (system.Contains("translation glossary", StringComparison.OrdinalIgnoreCase))
+            if (LastTask(messages) == "build_glossary")
             {
                 return """{"terms":[{"term":"ハルヒ","rendering":"Haruhi","notes":"","needs_lookup":true},{"term":"SOS団","rendering":"SOS Brigade","notes":"","needs_lookup":false}]}""";
             }
 
-            if (system.Contains("reviewing a subtitle translation", StringComparison.OrdinalIgnoreCase))
-            {
-                return """{"edits":[]}""";
-            }
-
-            draftSystems.Add(system);
-            return """{"translations":[{"position":1,"line":"Haruhi"}]}""";
+            return StandardResponder(messages);
         });
         var harness = new TranslationHarness(NullLogger.Instance, lookup);
 
@@ -298,26 +332,23 @@ public class TranslationHarnessTests
 
         Assert.Single(lookup.Queries);
         Assert.Equal("The Melancholy of Haruhi Suzumiya ハルヒ", lookup.Queries[0]);
-        Assert.Contains("Wikipedia snippet about Haruhi", draftSystems.Single());
-        Assert.Contains("SOS Brigade", draftSystems.Single());
+        Assert.Contains(chat.Calls.SelectMany(call => call),
+            message => message.Content.Contains("Wikipedia snippet about Haruhi"));
+        Assert.Contains(chat.Calls.SelectMany(call => call),
+            message => message.Content.Contains("SOS Brigade"));
     }
 
     [Fact]
     public async Task TranslateSubtitles_GlossaryFailureStillTranslates()
     {
-        var chat = new FakeChat((system, _) =>
+        var chat = new FakeChat((messages, _) =>
         {
-            if (system.Contains("translation glossary", StringComparison.OrdinalIgnoreCase))
+            if (LastTask(messages) == "build_glossary")
             {
                 throw new InvalidOperationException("glossary failed");
             }
 
-            if (system.Contains("reviewing a subtitle translation", StringComparison.OrdinalIgnoreCase))
-            {
-                return """{"edits":[]}""";
-            }
-
-            return """{"translations":[{"position":1,"line":"Bản dịch"}]}""";
+            return StandardResponder(messages);
         });
         var harness = new TranslationHarness(NullLogger.Instance);
 
@@ -334,22 +365,135 @@ public class TranslationHarnessTests
             progressService: null,
             CancellationToken.None);
 
-        Assert.Equal(["Bản dịch"], result[0].TranslatedLines);
+        Assert.Equal(["vi 1"], result[0].TranslatedLines);
     }
 
-    private sealed class FakeChat(Func<string, string, string> responder) : IChatCompletionService
+    [Fact]
+    public async Task TranslateSubtitles_FailureBeforeCompletionDoesNotEmitDraftLines()
     {
-        public List<(string System, string User)> Calls { get; } = [];
+        var chat = new FakeChat((messages, _) =>
+        {
+            if (LastTask(messages) == "translate_chunk")
+            {
+                throw new TranslationOutputTruncatedException("always cut");
+            }
 
-        public Task<string> CompleteAsync(
-            string systemPrompt,
-            string userPrompt,
+            return StandardResponder(messages);
+        });
+        var progress = NewProgress();
+        var harness = new TranslationHarness(NullLogger.Instance);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => harness.TranslateSubtitles(
+            [Subtitle(1, "原文")],
+            NewRequest(),
+            chat,
+            "LocalAI",
+            Pair(),
+            stripSubtitleFormatting: false,
+            preserveLineBreaks: false,
+            mediaContext: null,
+            humanize: true,
+            progress.Object,
+            CancellationToken.None));
+
+        progress.Verify(p => p.EmitLines(
+            It.IsAny<TranslationRequest>(),
+            It.IsAny<List<TranslatedLineData>>()), Times.Never);
+    }
+
+    private static Mock<IProgressService> NewProgress()
+    {
+        var progress = new Mock<IProgressService>();
+        progress.Setup(p => p.EmitLines(It.IsAny<TranslationRequest>(), It.IsAny<List<TranslatedLineData>>()))
+            .Returns(Task.CompletedTask);
+        progress.Setup(p => p.Emit(It.IsAny<TranslationRequest>(), It.IsAny<int>()))
+            .Returns(Task.CompletedTask);
+        return progress;
+    }
+
+    private static string StandardResponder(IReadOnlyList<ChatMessage> messages)
+    {
+        var task = LastTask(messages);
+        return task switch
+        {
+            "build_glossary" => """{"terms":[]}""",
+            "translate_chunk" => TranslateCues(messages),
+            "review_chunk" => """{"edits":[]}""",
+            "final_review" => """{"edits":[]}""",
+            _ => throw new InvalidOperationException($"Unexpected task: {task}")
+        };
+    }
+
+    private static string TranslateCues(IReadOnlyList<ChatMessage> messages)
+    {
+        using var document = ParseLastTask(messages);
+        var translations = document.RootElement.GetProperty("cues").EnumerateArray()
+            .Select(cue => new
+            {
+                position = cue.GetProperty("position").GetInt32(),
+                line = "vi " + cue.GetProperty("position").GetInt32()
+            })
+            .ToList();
+        return JsonSerializer.Serialize(new { translations });
+    }
+
+    private static string? LastTask(IReadOnlyList<ChatMessage> messages)
+    {
+        var user = messages.LastOrDefault(message => message.Role == "user");
+        if (user == null)
+        {
+            return null;
+        }
+
+        using var document = ParseContent(user.Content);
+        return document.RootElement.TryGetProperty("task", out var task)
+            ? task.GetString()
+            : null;
+    }
+
+    private static JsonDocument ParseLastTask(IReadOnlyList<ChatMessage> messages)
+    {
+        var user = messages.Last(message => message.Role == "user");
+        return ParseContent(user.Content);
+    }
+
+    private static JsonDocument ParseContent(string content)
+    {
+        var start = content.IndexOf('{');
+        var end = content.LastIndexOf('}');
+        return JsonDocument.Parse(content[start..(end + 1)]);
+    }
+
+    private sealed class FakeChat : IChatCompletionService
+    {
+        private readonly Func<IReadOnlyList<ChatMessage>, int, string> _responder;
+        private int _calls;
+
+        public FakeChat(Func<IReadOnlyList<ChatMessage>, string> responder)
+            : this((messages, _) => responder(messages))
+        {
+        }
+
+        public FakeChat(Func<IReadOnlyList<ChatMessage>, int, string> responder)
+        {
+            _responder = responder;
+        }
+
+        public List<IReadOnlyList<ChatMessage>> Calls { get; } = [];
+
+        public Task<string> CompleteConversationAsync(
+            IReadOnlyList<ChatMessage> messages,
             string sourceLanguage,
             string targetLanguage,
             CancellationToken cancellationToken)
         {
-            Calls.Add((systemPrompt, userPrompt));
-            return Task.FromResult(responder(systemPrompt, userPrompt));
+            var snapshot = messages.Select(message => new ChatMessage
+            {
+                Role = message.Role,
+                Content = message.Content
+            }).ToList();
+            Calls.Add(snapshot);
+            return Task.FromResult(_responder(snapshot, _calls++));
         }
     }
 

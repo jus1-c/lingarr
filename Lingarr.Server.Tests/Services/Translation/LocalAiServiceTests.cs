@@ -11,6 +11,7 @@ using Lingarr.Contracts.Models.Batch;
 using Lingarr.Core.Configuration;
 using Lingarr.Server.Exceptions;
 using Lingarr.Server.Interfaces.Services;
+using Lingarr.Server.Models.RequestTemplates;
 using Lingarr.Server.Services;
 using Lingarr.Server.Services.Translation;
 using Microsoft.Extensions.Logging;
@@ -223,27 +224,78 @@ public class LocalAiServiceTests
         JsonResponse(new { model = "gemma4:e4b", response = translatedJson, done = true });
 
     [Fact]
-    public async Task CompleteAsync_SendsProvidedSystemAndUserPrompts()
+    public async Task CompleteConversationAsync_SendsConversationMessages()
     {
         UseSettings(ChatEndpoint);
         var bodies = CaptureRequestBodies(() => ChatResponse("""{"ok":true}"""));
+        var messages = new List<ChatMessage>
+        {
+            new() { Role = "system", Content = "SYS" },
+            new() { Role = "user", Content = "U1" },
+            new() { Role = "assistant", Content = "A1" },
+            new() { Role = "user", Content = "U2" }
+        };
 
-        var result = await _service.CompleteAsync(
-            "CUSTOM SYSTEM", "CUSTOM USER", "ja", "vi", CancellationToken.None);
+        var result = await _service.CompleteConversationAsync(
+            messages, "ja", "vi", CancellationToken.None);
 
         Assert.Equal("""{"ok":true}""", result);
         using var request = JsonDocument.Parse(Assert.Single(bodies));
         Assert.Equal("gemma4:e4b", request.RootElement.GetProperty("model").GetString());
-        Assert.Equal(
-            "CUSTOM SYSTEM",
-            request.RootElement.GetProperty("messages")[0].GetProperty("content").GetString());
-        Assert.Equal(
-            "CUSTOM USER",
-            request.RootElement.GetProperty("messages")[1].GetProperty("content").GetString());
+        var sent = request.RootElement.GetProperty("messages");
+        Assert.Equal(4, sent.GetArrayLength());
+        Assert.Equal("SYS", sent[0].GetProperty("content").GetString());
+        Assert.Equal("assistant", sent[2].GetProperty("role").GetString());
+        Assert.Equal("U2", sent[3].GetProperty("content").GetString());
     }
 
-    private static HttpResponseMessage ChatResponse(string translatedJson) =>
-        JsonResponse(new { choices = new[] { new { message = new { content = translatedJson } } } });
+    [Fact]
+    public async Task CompleteConversationAsync_ContextError_ThrowsContextExceptionWithoutRetrying()
+    {
+        UseSettings(ChatEndpoint);
+        SetupResponse(() => new HttpResponseMessage
+        {
+            StatusCode = HttpStatusCode.BadRequest,
+            Content = new StringContent(
+                """{"error":{"message":"This model's maximum context length is 128000 tokens"}}""",
+                Encoding.UTF8,
+                "application/json")
+        });
+
+        await Assert.ThrowsAsync<TranslationContextException>(() => _service.CompleteConversationAsync(
+            [new ChatMessage { Role = "user", Content = "hello" }],
+            "ja",
+            "vi",
+            CancellationToken.None));
+        VerifyRequestsSent(1);
+    }
+
+    [Fact]
+    public async Task CompleteConversationAsync_TruncatedResponse_ThrowsTruncatedException()
+    {
+        UseSettings(ChatEndpoint);
+        SetupResponse(() => ChatResponse("""[{"position":1""", "length"));
+
+        await Assert.ThrowsAsync<TranslationOutputTruncatedException>(() => _service.CompleteConversationAsync(
+            [new ChatMessage { Role = "user", Content = "hello" }],
+            "ja",
+            "vi",
+            CancellationToken.None));
+        VerifyRequestsSent(1);
+    }
+
+    private static HttpResponseMessage ChatResponse(string translatedJson, string? finishReason = null) =>
+        JsonResponse(new
+        {
+            choices = new[]
+            {
+                new
+                {
+                    message = new { content = translatedJson },
+                    finish_reason = finishReason
+                }
+            }
+        });
 
     private static HttpResponseMessage JsonResponse(object body) => new()
     {

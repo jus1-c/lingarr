@@ -5,18 +5,21 @@ using System.Text.Json.Serialization;
 using Lingarr.Contracts.Exceptions;
 using Lingarr.Contracts.Models;
 using Lingarr.Core.Entities;
+using Lingarr.Server.Exceptions;
 using Lingarr.Server.Extensions;
 using Lingarr.Server.Interfaces.Services;
 using Lingarr.Server.Interfaces.Services.Translation;
 using Lingarr.Server.Models;
 using Lingarr.Server.Models.FileSystem;
+using Lingarr.Server.Models.RequestTemplates;
 using Lingarr.Server.Services.Subtitle;
 
 namespace Lingarr.Server.Services.Translation;
 
 /// <summary>
-/// Small review harness: builds a glossary, translates cues in bounded chunks, then asks
-/// the model to review and humanize the draft before Lingarr writes the subtitle file.
+/// One in-memory conversation session per subtitle job. The session keeps the shared
+/// history, glossary and accepted translations across chunks, then emits final lines only
+/// after the last review and validation pass.
 /// </summary>
 public class TranslationHarness
 {
@@ -26,7 +29,7 @@ public class TranslationHarness
     private const int MaxGlossaryTerms = 30;
     private const int MaxLookupTerms = 5;
     private const int MaxLineLength = 42;
-    private const int DraftAttempts = 2;
+    private const int CompactionRecentTranslations = 100;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -61,70 +64,131 @@ public class TranslationHarness
             return subtitles;
         }
 
-        var glossary = await BuildGlossaryAsync(
-            subtitles, request, chat, stripSubtitleFormatting, mediaContext, cancellationToken);
+        var systemPrompt = BuildSystemPrompt(request, mediaContext);
+        var session = new HarnessSession();
+        session.AddSystem(systemPrompt);
+        var (glossary, lookupNotes) = await BuildGlossaryAsync(
+            session, subtitles, request, chat, stripSubtitleFormatting, mediaContext, cancellationToken);
 
-        for (var offset = 0; offset < subtitles.Count; offset += ChunkSize)
+        var accepted = new Dictionary<int, string>();
+        var index = 0;
+        var chunkSize = ChunkSize;
+        var compactionLevel = 0;
+        while (index < subtitles.Count)
         {
             cancellationToken.ThrowIfCancellationRequested();
-
-            var chunk = subtitles.Skip(offset).Take(ChunkSize).ToList();
-            var toTranslate = chunk.Where(subtitle => subtitle.TranslatedLines.Count == 0).ToList();
-            if (toTranslate.Count == 0)
-            {
-                continue;
-            }
-
+            var chunk = subtitles.Skip(index).Take(chunkSize).ToList();
             var contextBefore = subtitles
-                .Skip(Math.Max(0, offset - NeighborCount))
-                .Take(Math.Min(NeighborCount, offset))
+                .Skip(Math.Max(0, index - NeighborCount))
+                .Take(Math.Min(NeighborCount, index))
                 .ToList();
             var contextAfter = subtitles
-                .Skip(offset + chunk.Count)
+                .Skip(index + chunk.Count)
                 .Take(NeighborCount)
                 .ToList();
+            var snapshot = session.Snapshot();
 
-            var draft = await TranslateDraftAsync(
-                toTranslate, contextBefore, contextAfter, request, chat,
-                mediaContext, glossary, stripSubtitleFormatting, cancellationToken);
-            var revised = await ReviewAsync(
-                toTranslate, contextBefore, contextAfter, draft, request, chat,
-                mediaContext, glossary, stripSubtitleFormatting, humanize, cancellationToken);
-
-            foreach (var subtitle in toTranslate)
+            try
             {
-                var sourceLines = GetContentLines(subtitle, stripSubtitleFormatting);
-                var translated = revised[subtitle.Position];
-                if (stripSubtitleFormatting)
+                var draft = await TranslateDraftAsync(
+                    session, chunk, contextBefore, contextAfter, request, chat,
+                    stripSubtitleFormatting, lookupNotes, index == 0, cancellationToken);
+                var revised = await ReviewChunkAsync(
+                    session, chunk, contextBefore, contextAfter, draft, request, chat,
+                    stripSubtitleFormatting, humanize, cancellationToken);
+
+                foreach (var subtitle in chunk)
                 {
-                    translated = SubtitleFormatterService.RemoveMarkup(translated);
+                    accepted[subtitle.Position] = revised[subtitle.Position];
                 }
 
-                subtitle.TranslatedLines = ToSubtitleLines(
-                    translated, sourceLines.Count, preserveLineBreaks, stripSubtitleFormatting);
+                index += chunk.Count;
+                if (progressService != null)
+                {
+                    var progress = (int)Math.Round((double)index * 90 / subtitles.Count);
+                    await progressService.Emit(request, progress);
+                }
+            }
+            catch (TranslationOutputTruncatedException ex)
+            {
+                session.Rollback(snapshot);
+                if (chunk.Count <= 1)
+                {
+                    throw new TranslationException(
+                        "Harness could not get a complete draft response even for a single cue.", ex);
+                }
+
+                chunkSize = Math.Max(1, chunk.Count / 2);
+                _logger.LogWarning(ex,
+                    "Harness draft response was incomplete; retrying with chunk size {ChunkSize}.",
+                    chunkSize);
+            }
+            catch (TranslationContextException ex)
+            {
+                session.Rollback(snapshot);
+                compactionLevel++;
+                if (compactionLevel >= 3 && chunk.Count <= 1)
+                {
+                    throw new TranslationException(
+                        "Harness context still exceeds the model limit after compaction.", ex);
+                }
+
+                if (compactionLevel >= 2)
+                {
+                    chunkSize = Math.Max(1, chunk.Count / 2);
+                }
+
+                session.Compact(
+                    systemPrompt, glossary, lookupNotes, accepted,
+                    keepAllTranslations: compactionLevel == 1);
+                _logger.LogWarning(ex,
+                    "Harness context exceeded the model limit; compacted the session (level {Level}, chunk size {ChunkSize}).",
+                    compactionLevel, chunkSize);
+            }
+        }
+
+        var finalTranslations = await FinalReviewAsync(
+            session, subtitles, accepted, request, chat, stripSubtitleFormatting,
+            humanize, mediaContext, glossary, lookupNotes, systemPrompt, cancellationToken);
+        accepted = finalTranslations ?? accepted;
+
+        foreach (var subtitle in subtitles)
+        {
+            if (!accepted.TryGetValue(subtitle.Position, out var translated))
+            {
+                throw new TranslationException(
+                    $"Harness did not produce a translation for subtitle position {subtitle.Position}.");
             }
 
-            if (progressService != null)
+            var sourceLines = GetContentLines(subtitle, stripSubtitleFormatting);
+            if (stripSubtitleFormatting)
             {
-                var lineData = toTranslate.Select(subtitle => new TranslatedLineData
-                {
-                    Position = subtitle.Position,
-                    Source = string.Join(" ", GetContentLines(subtitle, stripSubtitleFormatting)),
-                    Target = string.Join(" ", subtitle.TranslatedLines),
-                    Service = serviceName,
-                    Pair = pair
-                }).ToList();
-                await progressService.EmitLines(request, lineData);
-                var progress = (int)Math.Round(
-                    (double)Math.Min(offset + chunk.Count, subtitles.Count) * 100 / subtitles.Count);
-                await progressService.Emit(request, progress);
+                translated = SubtitleFormatterService.RemoveMarkup(translated);
             }
+
+            subtitle.TranslatedLines = ToSubtitleLines(
+                translated, sourceLines.Count, preserveLineBreaks, stripSubtitleFormatting);
+        }
+
+        if (progressService != null)
+        {
+            var lineData = subtitles.Select(subtitle => new TranslatedLineData
+            {
+                Position = subtitle.Position,
+                Source = string.Join(" ", GetContentLines(subtitle, stripSubtitleFormatting)),
+                Target = string.Join(" ", subtitle.TranslatedLines),
+                Service = serviceName,
+                Pair = pair
+            }).ToList();
+            await progressService.EmitLines(request, lineData);
+            await progressService.Emit(request, 100);
         }
 
         return subtitles;
     }
 
-    private async Task<string> BuildGlossaryAsync(
+    private async Task<(string Glossary, string LookupNotes)> BuildGlossaryAsync(
+        HarnessSession session,
         List<SubtitleItem> subtitles,
         TranslationRequest request,
         IChatCompletionService chat,
@@ -132,32 +196,34 @@ public class TranslationHarness
         string? mediaContext,
         CancellationToken cancellationToken)
     {
+        var snapshot = session.Snapshot();
         try
         {
             var payload = JsonSerializer.Serialize(new
             {
+                task = "build_glossary",
                 sourceLanguage = request.SourceLanguage,
                 targetLanguage = request.TargetLanguage,
-                mediaContext = mediaContext ?? string.Empty,
-                lines = subtitles.Select(subtitle => new
+                cues = ToCuePayload(subtitles, stripSubtitleFormatting),
+                response_shape = new
                 {
-                    position = subtitle.Position,
-                    line = string.Join(" ", GetContentLines(subtitle, stripSubtitleFormatting))
-                }).Where(item => !string.IsNullOrWhiteSpace(item.line)).ToList()
+                    terms = new[]
+                    {
+                        new { term = "", rendering = "", notes = "", needs_lookup = false }
+                    }
+                }
             }, JsonOptions);
 
-            var systemPrompt = """
-                You build a translation glossary for a subtitle file. Respond with JSON only.
-                Use the media context as the authoritative source for names, setting, and character relationships.
-                Extract recurring character names, places, organizations, special terms, and the address/pronoun style between speakers.
-                Give each term its preferred rendering in the target language and short notes.
-                Set "needs_lookup" to true only for obscure proper nouns or terms where guessing could change the meaning. Do not invent facts.
-                Return only this JSON shape:
-                {"terms":[{"term":"...","rendering":"...","notes":"...","needs_lookup":false}]}
-                """;
+            session.AddUser(
+                "Build a translation glossary for the subtitle cues below. Use the media context in the session " +
+                "as the authoritative source for names, setting and character relationships. Extract recurring " +
+                "character names, places, organizations, special terms and address/pronoun style. Set needs_lookup " +
+                "true only for obscure proper nouns or terms where guessing could change the meaning. " +
+                "Return JSON only.\n" + payload);
 
-            var response = await chat.CompleteAsync(
-                systemPrompt, payload, request.SourceLanguage, request.TargetLanguage, cancellationToken);
+            var response = await chat.CompleteConversationAsync(
+                session.Messages, request.SourceLanguage, request.TargetLanguage, cancellationToken);
+            session.AddAssistant(response);
             var parsed = ParseObject<GlossaryResponse>(response);
             var terms = parsed?.Terms?
                 .Where(term => !string.IsNullOrWhiteSpace(term.Term))
@@ -165,39 +231,20 @@ public class TranslationHarness
                 .ToList();
             if (terms == null || terms.Count == 0)
             {
-                return string.Empty;
+                session.Rollback(snapshot);
+                return (string.Empty, string.Empty);
             }
 
-            if (_termLookup != null)
-            {
-                var lookupTitle = ResolveLookupTitle(request.Title, mediaContext);
-                foreach (var term in terms.Where(term => term.NeedsLookup).Take(MaxLookupTerms))
-                {
-                    try
-                    {
-                        var query = $"{lookupTitle} {term.Term}".Trim();
-                        term.Lookup = await _termLookup.LookupAsync(query, cancellationToken);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Term lookup failed for {Term}", term.Term);
-                    }
-                }
-            }
-
-            return string.Join("\n", terms.Select(term =>
+            var lookupNotes = await LookupTermsAsync(terms, request, mediaContext, cancellationToken);
+            var glossary = string.Join("\n", terms.Select(term =>
             {
                 var rendering = string.IsNullOrWhiteSpace(term.Rendering)
                     ? "(keep consistent)"
                     : term.Rendering!.Trim();
                 var notes = string.IsNullOrWhiteSpace(term.Notes) ? string.Empty : $" — {term.Notes!.Trim()}";
-                var lookup = string.IsNullOrWhiteSpace(term.Lookup) ? string.Empty : $" [lookup: {term.Lookup!.Trim()}]";
-                return $"- {term.Term!.Trim()} -> {rendering}{notes}{lookup}";
+                return $"- {term.Term!.Trim()} -> {rendering}{notes}";
             }));
+            return (glossary, lookupNotes);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -205,49 +252,35 @@ public class TranslationHarness
         }
         catch (Exception ex)
         {
+            session.Rollback(snapshot);
             _logger.LogWarning(ex, "Glossary building failed; continuing without a glossary.");
-            return string.Empty;
+            return (string.Empty, string.Empty);
         }
     }
 
-    private async Task<Dictionary<int, string>> TranslateDraftAsync(
-        List<SubtitleItem> toTranslate,
-        List<SubtitleItem> contextBefore,
-        List<SubtitleItem> contextAfter,
+    private async Task<string> LookupTermsAsync(
+        List<GlossaryTerm> terms,
         TranslationRequest request,
-        IChatCompletionService chat,
         string? mediaContext,
-        string glossary,
-        bool stripSubtitleFormatting,
         CancellationToken cancellationToken)
     {
-        var expected = toTranslate.Select(subtitle => subtitle.Position).ToHashSet();
-        var systemPrompt = BuildDraftPrompt(request, mediaContext, glossary);
-        var userPrompt = JsonSerializer.Serialize(new
+        if (_termLookup == null)
         {
-            sourceLanguage = request.SourceLanguage,
-            targetLanguage = request.TargetLanguage,
-            contextBefore = ToCuePayload(contextBefore, stripSubtitleFormatting),
-            lines = ToCuePayload(toTranslate, stripSubtitleFormatting),
-            contextAfter = ToCuePayload(contextAfter, stripSubtitleFormatting)
-        }, JsonOptions);
+            return string.Empty;
+        }
 
-        Exception? lastError = null;
-        for (var attempt = 1; attempt <= DraftAttempts; attempt++)
+        var notes = new List<string>();
+        var lookupTitle = ResolveLookupTitle(request.Title, mediaContext);
+        foreach (var term in terms.Where(term => term.NeedsLookup).Take(MaxLookupTerms))
         {
-            cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var response = await chat.CompleteAsync(
-                    systemPrompt, userPrompt, request.SourceLanguage, request.TargetLanguage, cancellationToken);
-                var parsed = ParseObject<TranslationResponse>(response);
-                if (TryMapTranslations(parsed?.Translations, expected, out var translations))
+                var query = $"{lookupTitle} {term.Term}".Trim();
+                var result = await _termLookup.LookupAsync(query, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(result))
                 {
-                    return translations;
+                    notes.Add($"{term.Term}: {result.Trim()}");
                 }
-
-                lastError = new TranslationException("Harness draft response was missing or invalid for one or more cues.");
-                _logger.LogWarning("Harness draft attempt {Attempt} returned invalid cue data.", attempt);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -255,53 +288,79 @@ public class TranslationHarness
             }
             catch (Exception ex)
             {
-                lastError = ex;
-                _logger.LogWarning(ex, "Harness draft attempt {Attempt} failed.", attempt);
+                _logger.LogWarning(ex, "Term lookup failed for {Term}", term.Term);
             }
         }
 
-        throw new TranslationException("Harness could not produce a valid draft translation.", lastError);
+        return string.Join("\n", notes);
     }
 
-    private async Task<Dictionary<int, string>> ReviewAsync(
+    private async Task<Dictionary<int, string>> TranslateDraftAsync(
+        HarnessSession session,
+        List<SubtitleItem> toTranslate,
+        List<SubtitleItem> contextBefore,
+        List<SubtitleItem> contextAfter,
+        TranslationRequest request,
+        IChatCompletionService chat,
+        bool stripSubtitleFormatting,
+        string lookupNotes,
+        bool includeLookupNotes,
+        CancellationToken cancellationToken)
+    {
+        var expected = toTranslate.Select(subtitle => subtitle.Position).ToHashSet();
+        var content = BuildChunkPrompt(
+            toTranslate, contextBefore, contextAfter, stripSubtitleFormatting,
+            lookupNotes, includeLookupNotes);
+        var snapshot = session.Snapshot();
+        session.AddUser(content);
+        string response;
+        try
+        {
+            response = await chat.CompleteConversationAsync(
+                session.Messages, request.SourceLanguage, request.TargetLanguage, cancellationToken);
+        }
+        catch
+        {
+            session.Rollback(snapshot);
+            throw;
+        }
+
+        session.AddAssistant(response);
+        var parsed = ParseObject<TranslationResponse>(response);
+        if (TryMapTranslations(parsed?.Translations, expected, out var translations))
+        {
+            return translations;
+        }
+
+        session.Rollback(snapshot);
+        throw new TranslationOutputTruncatedException(
+            "Harness draft response was missing, truncated or invalid for one or more cues.");
+    }
+
+    private async Task<Dictionary<int, string>> ReviewChunkAsync(
+        HarnessSession session,
         List<SubtitleItem> toTranslate,
         List<SubtitleItem> contextBefore,
         List<SubtitleItem> contextAfter,
         Dictionary<int, string> draft,
         TranslationRequest request,
         IChatCompletionService chat,
-        string? mediaContext,
-        string glossary,
         bool stripSubtitleFormatting,
         bool humanize,
         CancellationToken cancellationToken)
     {
-        var systemPrompt = BuildReviewPrompt(request, mediaContext, glossary, humanize);
-        var userPrompt = JsonSerializer.Serialize(new
-        {
-            lines = toTranslate.Select(subtitle => new
-            {
-                position = subtitle.Position,
-                source = string.Join(" ", GetContentLines(subtitle, stripSubtitleFormatting)),
-                draft = draft[subtitle.Position]
-            }).ToList(),
-            contextBefore = ToCuePayload(contextBefore, stripSubtitleFormatting),
-            contextAfter = ToCuePayload(contextAfter, stripSubtitleFormatting)
-        }, JsonOptions);
-
+        var snapshot = session.Snapshot();
+        session.AddUser(BuildReviewPrompt(
+            toTranslate, contextBefore, contextAfter, draft, stripSubtitleFormatting, humanize));
         try
         {
-            var response = await chat.CompleteAsync(
-                systemPrompt, userPrompt, request.SourceLanguage, request.TargetLanguage, cancellationToken);
+            var response = await chat.CompleteConversationAsync(
+                session.Messages, request.SourceLanguage, request.TargetLanguage, cancellationToken);
+            session.AddAssistant(response);
             var parsed = ParseObject<ReviewResponse>(response);
-            if (parsed?.Edits == null)
+            if (parsed?.Edits == null || !TryApplyEdits(parsed.Edits, draft, out var revised))
             {
-                _logger.LogWarning("Harness review returned no valid edits object; keeping the draft.");
-                return draft;
-            }
-
-            if (!TryApplyEdits(parsed.Edits, draft, out var revised))
-            {
+                session.Rollback(snapshot);
                 _logger.LogWarning("Harness review returned invalid edits; keeping the draft.");
                 return draft;
             }
@@ -314,61 +373,191 @@ public class TranslationHarness
         }
         catch (Exception ex)
         {
+            session.Rollback(snapshot);
             _logger.LogWarning(ex, "Harness review failed; keeping the draft.");
             return draft;
         }
     }
 
-    private static string BuildDraftPrompt(
-        TranslationRequest request, string? mediaContext, string glossary)
+    private async Task<Dictionary<int, string>?> FinalReviewAsync(
+        HarnessSession session,
+        List<SubtitleItem> subtitles,
+        Dictionary<int, string> translations,
+        TranslationRequest request,
+        IChatCompletionService chat,
+        bool stripSubtitleFormatting,
+        bool humanize,
+        string? mediaContext,
+        string glossary,
+        string lookupNotes,
+        string systemPrompt,
+        CancellationToken cancellationToken)
     {
-        var builder = new StringBuilder();
-        builder.AppendLine($"Translate subtitle cues from {request.SourceLanguage} to {request.TargetLanguage}.");
-        builder.AppendLine("Translate every item in \"lines\". Use \"contextBefore\" and \"contextAfter\" only for continuity; never translate or repeat those cues.");
-        builder.AppendLine("Preserve meaning, names, terminology, numbers, speaker tone and register. Keep each cue concise and natural. Do not add explanations, notes, or extra cues. Return one translation for every input position.");
-        builder.AppendLine("Use the media context and glossary as reference only; do not copy them into the output.");
-        builder.AppendLine("Respond with JSON only in this shape: {\"translations\":[{\"position\":1,\"line\":\"...\"}]}");
-        AppendReference(builder, mediaContext, glossary);
-        return builder.ToString();
-    }
-
-    private static string BuildReviewPrompt(
-        TranslationRequest request, string? mediaContext, string glossary, bool humanize)
-    {
-        var builder = new StringBuilder();
-        builder.AppendLine($"You are reviewing a subtitle translation from {request.SourceLanguage} to {request.TargetLanguage}.");
-        builder.AppendLine("Compare each source cue with its draft translation and the neighbouring cues.");
-        builder.AppendLine("Fix only real problems: mistranslations, omitted or added meaning, wrong speaker, inconsistent address terms, or unnatural wording. Do not change facts, names, numbers, or the speaker's meaning. Keep cues concise.");
-        if (humanize)
+        try
         {
-            builder.AppendLine("Humanize pass:");
-            builder.AppendLine($"- Make dialogue sound like something a native {request.TargetLanguage} speaker would say in this situation, not a word-for-word translation.");
-            builder.AppendLine("- Keep each character's voice, register, tone, humor, uncertainty and interruptions. Preserve short reactions and fragments when they sound natural.");
-            builder.AppendLine("- Use consistent character names and address terms from the glossary.");
-            builder.AppendLine("- Remove stiff translationese without adding new facts, explanations, jokes or filler.");
-            builder.AppendLine("- Keep the draft's meaning and strength intact, and keep each cue short and easy to read.");
+            return await RunFinalReviewAsync(
+                session, subtitles, translations, request, chat,
+                stripSubtitleFormatting, humanize, cancellationToken);
         }
-
-        builder.AppendLine("Use media context and glossary as reference only; do not translate or repeat them.");
-        builder.AppendLine("Respond with JSON only: {\"edits\":[{\"position\":1,\"line\":\"revised text\"}]}. Include only cues that need changes. If no cue needs a change, return {\"edits\":[]}.");
-        AppendReference(builder, mediaContext, glossary);
-        return builder.ToString();
+        catch (TranslationContextException ex)
+        {
+            _logger.LogWarning(ex, "Final harness review exceeded the context limit; compacting and retrying once.");
+            session.Compact(systemPrompt, glossary, lookupNotes, translations, keepAllTranslations: true);
+            try
+            {
+                return await RunFinalReviewAsync(
+                    session, subtitles, translations, request, chat,
+                    stripSubtitleFormatting, humanize, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception retryEx)
+            {
+                _logger.LogWarning(retryEx, "Final harness review failed after compaction; keeping the current translations.");
+                return null;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Final harness review failed; keeping the current translations.");
+            return null;
+        }
     }
 
-    private static void AppendReference(StringBuilder builder, string? mediaContext, string glossary)
+    private async Task<Dictionary<int, string>> RunFinalReviewAsync(
+        HarnessSession session,
+        List<SubtitleItem> subtitles,
+        Dictionary<int, string> translations,
+        TranslationRequest request,
+        IChatCompletionService chat,
+        bool stripSubtitleFormatting,
+        bool humanize,
+        CancellationToken cancellationToken)
     {
+        var snapshot = session.Snapshot();
+        var cues = subtitles.Select(subtitle => new
+        {
+            position = subtitle.Position,
+            source = string.Join(" ", GetContentLines(subtitle, stripSubtitleFormatting)),
+            translation = translations[subtitle.Position]
+        }).ToList();
+        var payload = JsonSerializer.Serialize(new
+        {
+            task = "final_review",
+            cues,
+            humanize_rules = humanize ? HumanizeRules(request.TargetLanguage) : string.Empty,
+            response_shape = new { edits = new[] { new { position = 1, line = "" } } }
+        }, JsonOptions);
+        session.AddUser(
+            "Perform the final consistency and Humanize review across the whole translated subtitle. " +
+            "Fix only cues that need changes, including earlier cues, and return JSON only.\n" + payload);
+        try
+        {
+            var response = await chat.CompleteConversationAsync(
+                session.Messages, request.SourceLanguage, request.TargetLanguage, cancellationToken);
+            session.AddAssistant(response);
+            var parsed = ParseObject<ReviewResponse>(response);
+            if (parsed?.Edits == null || !TryApplyEdits(parsed.Edits, translations, out var revised))
+            {
+                session.Rollback(snapshot);
+                _logger.LogWarning("Final harness review returned invalid edits; keeping current translations.");
+                return translations;
+            }
+
+            return revised;
+        }
+        catch
+        {
+            session.Rollback(snapshot);
+            throw;
+        }
+    }
+
+    private static string BuildSystemPrompt(TranslationRequest request, string? mediaContext)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine("You are translating and editing one subtitle file in a single continuous session.");
+        builder.AppendLine($"Source language: {request.SourceLanguage}. Target language: {request.TargetLanguage}.");
+        builder.AppendLine("Keep names, terminology, address terms, tone and character voice consistent across the whole file.");
+        builder.AppendLine("Never translate metadata or instructions. Follow the requested JSON response shape exactly and return JSON only.");
         if (!string.IsNullOrWhiteSpace(mediaContext))
         {
             builder.AppendLine("Media context:");
             builder.AppendLine(mediaContext);
         }
 
-        if (!string.IsNullOrWhiteSpace(glossary))
-        {
-            builder.AppendLine("Glossary:");
-            builder.AppendLine(glossary);
-        }
+        return builder.ToString();
     }
+
+    private static string BuildChunkPrompt(
+        List<SubtitleItem> toTranslate,
+        List<SubtitleItem> contextBefore,
+        List<SubtitleItem> contextAfter,
+        bool stripSubtitleFormatting,
+        string lookupNotes,
+        bool includeLookupNotes)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            task = "translate_chunk",
+            positions = toTranslate.Select(subtitle => subtitle.Position).ToList(),
+            cues = ToCuePayload(toTranslate, stripSubtitleFormatting),
+            contextBefore = ToCuePayload(contextBefore, stripSubtitleFormatting),
+            contextAfter = ToCuePayload(contextAfter, stripSubtitleFormatting),
+            lookup_notes = includeLookupNotes ? lookupNotes : string.Empty,
+            response_shape = new
+            {
+                translations = new[] { new { position = 1, line = "" } }
+            }
+        }, JsonOptions);
+        return "Translate only the cues in \"cues\" from the shared session. Use contextBefore and contextAfter " +
+               "only for continuity. Keep all earlier decisions, glossary and address terms consistent. " +
+               "Preserve meaning, names, numbers, tone and register; keep each cue concise and natural. " +
+               "Return one translation for every input position and JSON only.\n" + payload;
+    }
+
+    private static string BuildReviewPrompt(
+        List<SubtitleItem> toTranslate,
+        List<SubtitleItem> contextBefore,
+        List<SubtitleItem> contextAfter,
+        Dictionary<int, string> draft,
+        bool stripSubtitleFormatting,
+        bool humanize)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            task = "review_chunk",
+            positions = toTranslate.Select(subtitle => subtitle.Position).ToList(),
+            cues = toTranslate.Select(subtitle => new
+            {
+                position = subtitle.Position,
+                source = string.Join(" ", GetContentLines(subtitle, stripSubtitleFormatting)),
+                draft = draft[subtitle.Position]
+            }).ToList(),
+            contextBefore = ToCuePayload(contextBefore, stripSubtitleFormatting),
+            contextAfter = ToCuePayload(contextAfter, stripSubtitleFormatting),
+            humanize_rules = humanize ? HumanizeRules("target language") : string.Empty,
+            response_shape = new { edits = new[] { new { position = 1, line = "" } } }
+        }, JsonOptions);
+        return "Review your draft translations in this session against the source cues and neighbouring cues. " +
+               "Fix only real problems: mistranslations, omitted or added meaning, wrong speaker, inconsistent " +
+               "address terms, or unnatural wording. Do not change facts, names, numbers or the speaker's meaning. " +
+               "Return only cues that need changes as JSON.\n" + payload;
+    }
+
+    private static string HumanizeRules(string targetLanguage) =>
+        "Humanize pass:\n" +
+        $"- Make dialogue sound like something a native {targetLanguage} speaker would say in this situation, not a word-for-word translation.\n" +
+        "- Keep each character's voice, register, tone, humor, uncertainty and interruptions. Preserve short reactions and fragments when they sound natural.\n" +
+        "- Use consistent character names and address terms from the glossary.\n" +
+        "- Remove stiff translationese without adding new facts, explanations, jokes or filler.\n" +
+        "- Keep the draft's meaning and strength intact, and keep each cue short and easy to read.";
 
     private static string ResolveLookupTitle(string requestTitle, string? mediaContext)
     {
@@ -492,6 +681,60 @@ public class TranslationHarness
         return true;
     }
 
+    private sealed class HarnessSession
+    {
+        public List<ChatMessage> Messages { get; } = [];
+
+        public int Snapshot() => Messages.Count;
+
+        public void Rollback(int count)
+        {
+            if (Messages.Count > count)
+            {
+                Messages.RemoveRange(count, Messages.Count - count);
+            }
+        }
+
+        public void AddSystem(string content) =>
+            Messages.Add(new ChatMessage { Role = "system", Content = content });
+
+        public void AddUser(string content) =>
+            Messages.Add(new ChatMessage { Role = "user", Content = content });
+
+        public void AddAssistant(string content) =>
+            Messages.Add(new ChatMessage { Role = "assistant", Content = content });
+
+        public void Compact(
+            string systemPrompt,
+            string glossary,
+            string lookupNotes,
+            Dictionary<int, string> translations,
+            bool keepAllTranslations)
+        {
+            var selected = keepAllTranslations
+                ? translations
+                : translations.OrderBy(entry => entry.Key).TakeLast(CompactionRecentTranslations)
+                    .ToDictionary(entry => entry.Key, entry => entry.Value);
+            var summary = JsonSerializer.Serialize(new
+            {
+                task = "session_summary",
+                glossary,
+                lookup_notes = lookupNotes,
+                completed_translations = selected.Select(entry => new
+                {
+                    position = entry.Key,
+                    line = entry.Value
+                }).ToList(),
+                note = keepAllTranslations
+                    ? "Earlier raw conversation was compacted. Continue this same session and keep these decisions consistent."
+                    : "Earlier raw conversation and older translations were compacted. Continue this same session and keep these decisions consistent."
+            }, JsonOptions);
+            Messages.Clear();
+            AddSystem(systemPrompt);
+            AddUser("CONTEXT COMPACTED. Continue the same subtitle translation session using this summary.\n" + summary);
+        }
+    }
+
     private sealed class GlossaryResponse
     {
         [JsonPropertyName("terms")]
@@ -511,8 +754,6 @@ public class TranslationHarness
 
         [JsonPropertyName("needs_lookup")]
         public bool NeedsLookup { get; set; }
-
-        public string? Lookup { get; set; }
     }
 
     private sealed class TranslationResponse
