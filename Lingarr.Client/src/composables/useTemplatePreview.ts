@@ -23,6 +23,10 @@ export function useTemplatePreview(props: TemplatePreviewProps) {
         const lineToTranslate =
             'The answer to the ultimate question of life, the universe, and everything is 42.'
 
+        const mediaContext =
+            'Series: The Hitchhiker\'s Guide to the Galaxy\n' +
+            'Episode: S01E01 - Pilot'
+
         const values: Record<string, string> = {
             model: props.serviceType || 'aya-expanse',
             sourceLanguage: sourceLang,
@@ -31,7 +35,8 @@ export function useTemplatePreview(props: TemplatePreviewProps) {
             contextBefore: useBatchTranslation
                 ? ''
                 : 'What is the answer to the ultimate question?',
-            contextAfter: useBatchTranslation ? '' : 'That is not an answer we can work with.'
+            contextAfter: useBatchTranslation ? '' : 'That is not an answer we can work with.',
+            mediaContext: mediaContext
         }
 
         const prompt =
