@@ -27,8 +27,6 @@ public class TranslationHarness
     public const int ChunkSize = 50;
 
     private const int NeighborCount = 3;
-    private const int MaxGlossaryTerms = 30;
-    private const int MaxLookupTerms = 5;
     private const int MaxLineLength = 42;
     private const int CompactionRecentTranslations = 100;
 
@@ -237,7 +235,6 @@ public class TranslationHarness
             var parsed = ParseObject<GlossaryResponse>(response, "glossary");
             var terms = parsed?.Terms?
                 .Where(term => !string.IsNullOrWhiteSpace(term.Term))
-                .Take(MaxGlossaryTerms)
                 .ToList();
             if (terms == null || terms.Count == 0)
             {
@@ -289,11 +286,19 @@ public class TranslationHarness
 
         var notes = new List<string>();
         var lookupTitle = ResolveLookupTitle(request.Title, mediaContext);
-        foreach (var term in terms.Where(term => term.NeedsLookup).Take(MaxLookupTerms))
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var attempted = 0;
+        foreach (var term in terms.Where(term => term.NeedsLookup))
         {
+            var query = $"{lookupTitle} {term.Term}".Trim();
+            if (!seen.Add(query))
+            {
+                continue;
+            }
+
+            attempted++;
             try
             {
-                var query = $"{lookupTitle} {term.Term}".Trim();
                 var result = await _termLookup.LookupAsync(query, cancellationToken);
                 if (!string.IsNullOrWhiteSpace(result))
                 {
@@ -310,6 +315,9 @@ public class TranslationHarness
             }
         }
 
+        _logger.LogInformation(
+            "Harness term lookup: {Queries} unique queries, {Notes} notes",
+            attempted, notes.Count);
         return string.Join("\n", notes);
     }
 

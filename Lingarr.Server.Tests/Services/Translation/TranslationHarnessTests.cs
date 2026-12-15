@@ -339,6 +339,68 @@ public class TranslationHarnessTests
     }
 
     [Fact]
+    public async Task TranslateSubtitles_LooksUpEveryFlaggedTermWithoutCap()
+    {
+        var terms = Enumerable.Range(1, 35)
+            .Select(index => new
+            {
+                term = $"term{index}",
+                rendering = $"term{index}",
+                notes = "",
+                needs_lookup = true
+            })
+            .ToList();
+        var lookup = new FakeLookup("snippet");
+        var chat = new FakeChat((messages, _) => LastTask(messages) == "build_glossary"
+            ? JsonSerializer.Serialize(new { terms })
+            : StandardResponder(messages));
+        var harness = new TranslationHarness(NullLogger.Instance, lookup);
+
+        await harness.TranslateSubtitles(
+            [Subtitle(1, "原文")],
+            NewRequest(),
+            chat,
+            "LocalAI",
+            Pair(),
+            stripSubtitleFormatting: false,
+            preserveLineBreaks: false,
+            mediaContext: null,
+            humanize: false,
+            progressService: null,
+            CancellationToken.None);
+
+        Assert.Equal(35, lookup.Queries.Count);
+        Assert.Contains("term35", string.Join("\n", lookup.Queries));
+    }
+
+    [Fact]
+    public async Task TranslateSubtitles_LooksUpDuplicateTermOnce()
+    {
+        const string glossary =
+            """{"terms":[{"term":"ハルヒ","rendering":"Haruhi","notes":"","needs_lookup":true},{"term":"ハルヒ","rendering":"Haruhi","notes":"","needs_lookup":true}]}""";
+        var lookup = new FakeLookup("snippet");
+        var chat = new FakeChat((messages, _) => LastTask(messages) == "build_glossary"
+            ? glossary
+            : StandardResponder(messages));
+        var harness = new TranslationHarness(NullLogger.Instance, lookup);
+
+        await harness.TranslateSubtitles(
+            [Subtitle(1, "原文")],
+            NewRequest(),
+            chat,
+            "LocalAI",
+            Pair(),
+            stripSubtitleFormatting: false,
+            preserveLineBreaks: false,
+            mediaContext: null,
+            humanize: false,
+            progressService: null,
+            CancellationToken.None);
+
+        Assert.Single(lookup.Queries);
+    }
+
+    [Fact]
     public async Task TranslateSubtitles_GlossaryFailureStillTranslates()
     {
         var chat = new FakeChat((messages, _) =>

@@ -92,7 +92,7 @@ Batch translation does not use the user prompt. The batch is sent as the user me
 
 For subtitle files and subtitle content translated with the LocalAI provider, **Smart translation harness** adds a small review workflow to a normal Translate request. Enable it under Translation Request settings. It runs in place of the regular batch or line-by-line translation path for that request:
 
-1. Build a shared glossary from the subtitle lines and `{mediaContext}`. Obscure names or terms flagged by the model may be looked up on Wikipedia; only the request title and term are sent to the lookup.
+1. Build a shared glossary from the subtitle lines and `{mediaContext}`. Every named term the model flags as uncertain is looked up on Wikipedia; only the request title and term are sent to the lookup. All Lingarr lookups share one in-process queue that sends at most one request at a time, paced to 200 requests per minute, and retries once after a `429` when the provider supplies `Retry-After`.
 2. Translate the subtitle in chunks of up to 50 cues inside one continuous chat session. Every request carries the earlier research, drafts, reviews and decisions, so later chunks stay consistent with what the model already wrote.
 3. Review the draft against the source and nearby cues. When **Humanize review** is enabled, the review also rewrites stiff or literal dialogue so it sounds natural in the target language while keeping meaning, names, address terms, and tone.
 4. Keep the draft when a review response is missing, invalid, or contains unknown or empty cue positions.

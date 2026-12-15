@@ -190,7 +190,11 @@ public static class ServiceCollectionExtensions
         builder.Services.AddScoped<ITranslationServiceInstanceService, TranslationServiceInstanceService>();
         builder.Services.AddSingleton<LanguageCodeService>();
         builder.Services.AddSingleton<IRequestTemplateService, RequestTemplateService>();
-        builder.Services.AddHttpClient<ITermLookupService, WikipediaTermLookupService>();
+        builder.Services.AddSingleton<ITermLookupThrottle>(
+            _ => new TermLookupThrottle(TimeSpan.FromMilliseconds(300)));
+        builder.Services.AddSingleton<ITermLookupService>(services => new WikipediaTermLookupService(
+            services.GetRequiredService<IHttpClientFactory>().CreateClient(),
+            services.GetRequiredService<ITermLookupThrottle>()));
 
         // Register manifests
         builder.Services.AddSingleton<IPluginManifest, AnthropicPluginManifest>();
