@@ -69,6 +69,9 @@ public class TranslationHarness
         _logger.LogInformation(
             "Harness session started: {CueCount} cues, {SourceLanguage}->{TargetLanguage}, humanize={Humanize}",
             subtitles.Count, request.SourceLanguage, request.TargetLanguage, humanize);
+        _logger.LogInformation(
+            "Harness media context:\n{MediaContext}",
+            string.IsNullOrWhiteSpace(mediaContext) ? "(none)" : mediaContext);
         var (glossary, lookupNotes) = await BuildGlossaryAsync(
             session, subtitles, request, chat, stripSubtitleFormatting, mediaContext, cancellationToken);
 
